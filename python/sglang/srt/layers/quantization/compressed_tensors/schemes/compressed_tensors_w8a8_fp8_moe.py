@@ -90,12 +90,13 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
         if self.use_ppu_mega_moe:
             architectures = process_model_config().hf_config.architectures
             if architectures[0] not in (
+                "GlmMoeDsaForCausalLM",
                 "Glm5NextForConditionalGeneration",
                 "MiniMaxM3SparseForCausalLM",
                 "MiniMaxM3SparseForConditionalGeneration",
             ):
                 raise ValueError(
-                    "PPU compressed-tensors FP8 MegaMoE supports only GLM-5.3-Flash "
+                    "PPU compressed-tensors FP8 MegaMoE supports only GLM "
                     "and MiniMax M3 architectures with no ordinary-runner fallback."
                 )
             offload = get_exec().offload
@@ -450,7 +451,7 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
                 or getattr(moe_runner_config, "no_combine", False)
                 or (
                     process_model_config().hf_config.architectures[0]
-                    == "Glm5NextForConditionalGeneration"
+                    in ("GlmMoeDsaForCausalLM", "Glm5NextForConditionalGeneration")
                     and moe_runner_config.activation != "silu"
                 )
             ):

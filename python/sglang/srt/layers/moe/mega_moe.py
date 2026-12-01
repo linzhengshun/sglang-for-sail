@@ -538,7 +538,11 @@ def run_mega_routed_experts(
 
     mma_type = _mega_moe_mma_type(experts)
     fp8_channelwise = mma_type == "fp8xfp8"
-    ultra_ep_manager = None
+    ultra_ep_manager = getattr(experts, "_ultra_ep_ppu_mega_manager", None)
+    if ultra_ep_manager is not None:
+        if not _is_sail or mma_type not in ("fp8xfp8", "fp4xfp4"):
+            raise ValueError("UltraEP requires PPU channelwise FP8 or MXFP4 W4A4.")
+        num_experts = ultra_ep_manager.num_global_physical_experts
     if fp8_channelwise:
         if not is_mega_moe_experts_ready(experts):
             raise RuntimeError(
@@ -552,9 +556,6 @@ def run_mega_routed_experts(
             or shared_l2_weights is not None
         ):
             raise ValueError("PPU FP8 MegaMoE requires separate shared experts.")
-        ultra_ep_manager = getattr(experts, "_ultra_ep_ppu_mega_manager", None)
-        if ultra_ep_manager is not None:
-            num_experts = ultra_ep_manager.num_global_physical_experts
 
     if _is_sail and activation == "swigluoai":
         activation = "swiglu_oai"
@@ -700,7 +701,11 @@ def run_mega_routed_experts(
     # Preserve the release PPU FP4 allocation and the verified FP8 runner's
     # one-row placeholder on idle ranks (pre-dispatch invalidates its routes).
     # The CUDA tvm-ffi binding also requires a non-null output pointer.
-    output_rows = num_tokens if _is_sail and not fp8_channelwise else max(num_tokens, 1)
+    output_rows = (
+        num_tokens
+        if _is_sail and not fp8_channelwise and ultra_ep_manager is None
+        else max(num_tokens, 1)
+    )
     y = torch.empty(
         (output_rows, hidden_size),
         dtype=torch.bfloat16,
@@ -727,7 +732,7 @@ def run_mega_routed_experts(
                 "fp8xfp8": "fp8_fp8_mega_moe",
             }[mma_type]
             mega_moe_kernel = getattr(deep_gemm, kernel_name)
-            if fp8_channelwise:
+            if ultra_ep_manager is not None:
                 kernel_kwargs.update(replica_kwargs)
                 if weight_event is not None:
                     weight_event.current_stream_wait()
