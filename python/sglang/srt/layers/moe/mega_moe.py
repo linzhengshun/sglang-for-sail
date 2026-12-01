@@ -241,8 +241,6 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
             )
         return False
     if get_is_capture_mode():
-        if fp8_channelwise:
-            raise RuntimeError("PPU channelwise FP8 MegaMoE requires eager execution.")
         return True
 
     global_num_tokens = get_dp_global_num_tokens()
@@ -548,8 +546,6 @@ def run_mega_routed_experts(
             raise RuntimeError(
                 "PPU FP8 MegaMoE needs packed channelwise weights on SM89."
             )
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("PPU FP8 MegaMoE requires eager execution.")
         if (
             num_shared_experts
             or shared_l1_weights is not None
