@@ -66,3 +66,28 @@ def flash_mla_sparse_quantized_fwd(
         compute_aux=False,
     )
     return out
+
+
+def flash_mla_sparse_quantized_decode_fwd(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    sm_scale: float,
+    d_v: int = 512,
+    topk_length: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    require_sparse_fp8_attention()
+    if not callable(getattr(_flashmla, "flash_mla_sparse_quantized_decode_fwd", None)):
+        raise RuntimeError("PPU RoPE FP8 decode requires flash_mla_sparse_quantized_decode_fwd.")
+    out, _ = _flashmla.flash_mla_sparse_quantized_decode_fwd(
+        q,
+        kv,
+        indices,
+        sm_scale,
+        quantization=_flashmla.QuantizedAttentionConfig(q_scale=1.0, kv_scale=1.0),
+        d_v=d_v,
+        attn_sink=None,
+        topk_length=topk_length,
+        out=None,
+    )
+    return out
