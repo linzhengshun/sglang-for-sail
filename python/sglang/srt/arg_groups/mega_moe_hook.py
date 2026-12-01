@@ -113,6 +113,7 @@ def mega_moe_needs_token_budget(
 
 _PPU_CHANNELWISE_FP8_ARCHS = frozenset(
     {
+        "GlmMoeDsaForCausalLM",
         "Glm5NextForConditionalGeneration",
         "MiniMaxM3SparseForCausalLM",
         "MiniMaxM3SparseForConditionalGeneration",
@@ -260,14 +261,19 @@ def _validate_ppu_ultra_ep(
     if channelwise_fp8 is None:
         channelwise_fp8 = _ppu_channelwise_fp8_routed_experts(hf_quant_config)
     if (
-        model_arch != "Glm5NextForConditionalGeneration"
-        or hf_quant_config.get("quant_method") != "compressed-tensors"
-        or not channelwise_fp8
+        model_arch not in ("GlmMoeDsaForCausalLM", "Glm5NextForConditionalGeneration")
+        or not (
+            (
+                hf_quant_config.get("quant_method") == "compressed-tensors"
+                and channelwise_fp8
+            )
+            or hf_quant_config.get("quant_method") == "mxfp4"
+        )
         or not cfg.disable_shared_experts_fusion
         or cfg.enforce_shared_experts_fusion
     ):
         raise ValueError(
-            "UltraEP MegaMoE requires GLM-5.3-Flash channelwise FP8 and "
+            "UltraEP MegaMoE requires GLM channelwise FP8 or MXFP4 and "
             "--disable-shared-experts-fusion."
         )
     if (
