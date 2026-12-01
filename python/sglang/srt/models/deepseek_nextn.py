@@ -25,6 +25,7 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from sglang.kernels.ops.layernorm.fused_eh_norm import fused_eh_norm
+from sglang.srt.configs.model_config import is_glm_moe_dsa
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers.attention.index_topk_share import IndexTopKShareState
@@ -45,7 +46,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTe
 from sglang.srt.models.deepseek_common.utils import enable_nextn_moe_bf16_cast_to_fp8
 from sglang.srt.models.deepseek_v2 import DeepseekV2DecoderLayer, DeepseekV3ForCausalLM
 from sglang.srt.models.utils import WeightsMapper
-from sglang.srt.runtime_context import get_model, get_parallel, get_spec
+from sglang.srt.runtime_context import get_model, get_parallel, get_platform, get_spec
 from sglang.srt.utils import BumpAllocator, add_prefix, is_cuda, is_npu
 
 logger = logging.getLogger(__name__)
@@ -90,12 +91,20 @@ class DeepseekModelNextN(nn.Module):
         self.enorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.hnorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
-        if quant_config is not None and quant_config.get_name() == "quark":
+        use_quark_eh_proj = (
+            quant_config is not None and quant_config.get_name() == "quark"
+        )
+        use_glm_fp8_eh_proj = (
+            get_platform().is_ppu
+            and is_glm_moe_dsa(config)
+            and envs.SGLANG_PPU_DENSE_GEMM_MODE.get() == "w8a8"
+        )
+        if use_quark_eh_proj or use_glm_fp8_eh_proj:
             self.eh_proj = ReplicatedLinear(
                 2 * config.hidden_size,
                 config.hidden_size,
                 bias=False,
-                quant_config=quant_config,
+                quant_config=quant_config if use_quark_eh_proj else None,
                 prefix=add_prefix("eh_proj", prefix),
             )
         else:
