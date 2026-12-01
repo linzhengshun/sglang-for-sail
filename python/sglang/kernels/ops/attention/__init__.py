@@ -85,6 +85,16 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="attention.flash_mla_sparse_quantized_decode_fwd",
+        backend=KernelBackend.FLASHMLA,
+        target="sglang.kernels.ops.attention.ppu_flash_mla:flash_mla_sparse_quantized_decode_fwd",
+        capabilities=frozenset(
+            {CapabilityRequirement.sail(min_sm=(8, 9), max_sm=(8, 9))}
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="attention.kda_qwen38_qsa_sm121",
         backend=KernelBackend.KDA,
         target=("sglang.kernels.kda_kernels.qwen38_qsa_sm121:qwen38_qsa_sm121"),
@@ -129,6 +139,19 @@ def flash_mla_sparse_quantized_fwd(
     """Run native PPU sparse attention over raw E4M3 Q and KV."""
     return get_kernel(
         "attention.flash_mla_sparse_quantized_fwd", KernelBackend.FLASHMLA
+    )(q, kv, indices, sm_scale, d_v, topk_length)
+
+
+def flash_mla_sparse_quantized_decode_fwd(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    sm_scale: float,
+    d_v: int = 512,
+    topk_length: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    return get_kernel(
+        "attention.flash_mla_sparse_quantized_decode_fwd", KernelBackend.FLASHMLA
     )(q, kv, indices, sm_scale, d_v, topk_length)
 
 

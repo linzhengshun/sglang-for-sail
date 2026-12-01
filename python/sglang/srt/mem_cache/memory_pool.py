@@ -5090,8 +5090,8 @@ class MLATokenToKVPool(KVCache):
                 and not self.dsa_kv_cache_store_fp8
                 and not get_parallel().dcp_enabled
                 and self.kv_lora_rank == 512
-                and self.qk_rope_head_dim == 0
-                and self.kv_cache_dim == 512
+                and self.qk_rope_head_dim in (0, 64)
+                and self.kv_cache_dim == self.kv_lora_rank + self.qk_rope_head_dim
             )
         ):
             # Raw FP8 consumers do not need the packed pool's per-block scales.

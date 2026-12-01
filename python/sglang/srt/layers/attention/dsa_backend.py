@@ -633,17 +633,17 @@ def _validate_ppu_native_q8_geometry(
     kv_cache_dim: int,
     packed_fp8: bool,
 ) -> None:
-    if kv_lora_rank != 512 or qk_rope_head_dim != 0:
-        raise ValueError("PPU flashmla_sparse_q8 requires 512-wide NoPE MLA.")
+    if kv_lora_rank != 512 or qk_rope_head_dim not in (0, 64):
+        raise ValueError("PPU flashmla_sparse_q8 requires 512-wide MLA with zero or 64 RoPE channels.")
     if (
         kv_cache_dtype != torch.float8_e4m3fn
         or pool_dtype != torch.float8_e4m3fn
-        or kv_cache_dim != 512
+        or kv_cache_dim != kv_lora_rank + qk_rope_head_dim
         or packed_fp8
     ):
         raise ValueError(
             "PPU flashmla_sparse_q8 requires --kv-cache-dtype fp8_e4m3 with "
-            f"a raw 512-wide pool; got dtype={kv_cache_dtype}, "
+            f"a raw {kv_lora_rank + qk_rope_head_dim}-wide pool; got dtype={kv_cache_dtype}, "
             f"width={kv_cache_dim}, packed={packed_fp8}."
         )
 
@@ -3576,7 +3576,9 @@ class DeepseekSparseAttnBackend(
             raise ValueError(
                 "PPU flashmla_sparse_q8 supports at most 2176 top-k columns."
             )
-        if self.num_q_heads <= 0 or self.flashmla_padding % self.num_q_heads:
+        if self.num_q_heads <= 0 or (
+            self.qk_rope_head_dim == 0 and self.flashmla_padding % self.num_q_heads
+        ):
             raise ValueError(
                 f"PPU flashmla_sparse_q8 needs a head count dividing {self.flashmla_padding}; "
                 f"got {self.num_q_heads}."
@@ -3658,13 +3660,13 @@ class DeepseekSparseAttnBackend(
             return q_nope.new_empty((0, heads, v_head_dim))
         if (
             dim != 512
-            or q_rope.shape[-1] != 0
+            or q_rope.shape[-1] not in (0, 64)
             or v_head_dim != 512
             or kv_cache.dtype != torch.float8_e4m3fn
-            or kv_cache.shape[-1] != 512
+            or kv_cache.shape[-1] != dim + q_rope.shape[-1]
         ):
             raise ValueError(
-                "PPU flashmla_sparse_q8 expects raw e4m3 KV and 512-wide NoPE Q/V."
+                "PPU flashmla_sparse_q8 expects raw e4m3 KV with 512 latent and zero or 64 RoPE channels."
             )
         if (
             page_table_1 is None
@@ -3708,10 +3710,11 @@ class DeepseekSparseAttnBackend(
         elif topk_length is not None:
             topk_length = self._normalize_ppu_q8_topk_lengths(topk_length, indices)
 
-        pad_heads = heads if heads % 16 == 0 else self.flashmla_padding
+        flat_dim = dim + q_rope.shape[-1]
+        pad_heads = heads if flat_dim == 576 or heads % 16 == 0 else self.flashmla_padding
         q_fp8 = self._acquire_ppu_q8_buffer(
             ("query", heads),
-            (rows, pad_heads, dim),
+            (rows, pad_heads, flat_dim),
             torch.float8_e4m3fn,
             q_nope.device,
             reuse_buffers,
@@ -3724,10 +3727,20 @@ class DeepseekSparseAttnBackend(
                 q_fp8[start:end], q_nope[start:end], q_rope[start:end], heads
             )
 
-        from sglang.kernels.ops.attention import flash_mla_sparse_quantized_fwd
+        from sglang.kernels.ops.attention import (
+            flash_mla_sparse_quantized_decode_fwd,
+            flash_mla_sparse_quantized_fwd,
+        )
 
-        # On SM89 the native decode entry point requires d_qk=576; 512-wide
-        # NoPE decode uses the same native FP8 kernel as sparse prefill.
+        if flat_dim == 576 and reuse_buffers and padded_width <= 2048:
+            return flash_mla_sparse_quantized_decode_fwd(
+                q=q_fp8,
+                kv=kv_cache,
+                indices=indices.unsqueeze(1),
+                sm_scale=sm_scale,
+                d_v=v_head_dim,
+                topk_length=topk_length,
+            )[:, :heads]
         out = flash_mla_sparse_quantized_fwd(
             q=q_fp8,
             kv=kv_cache,

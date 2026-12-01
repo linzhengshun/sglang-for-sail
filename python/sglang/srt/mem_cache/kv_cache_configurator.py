@@ -3659,7 +3659,7 @@ def calculate_mla_kv_cache_dim(
         and get_platform().device_sm == 89
         and kv_cache_dtype == torch.float8_e4m3fn
         and kv_lora_rank == 512
-        and qk_rope_head_dim == 0
+        and qk_rope_head_dim in (0, 64)
     ):
         raw_kv_layout_backends.add("flashmla_sparse_q8")
     kernel = get_exec().kernel
