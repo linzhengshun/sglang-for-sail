@@ -31,11 +31,12 @@ from sglang.srt.layers.moe.mega_moe_sm90 import (
     is_sm90_fp8_mega_moe_available,
     run_sm90_mega_routed,
 )
+from sglang.srt.layers.moe.topk import is_expert_remapping_enabled
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.models.deepseek_common.utils import _device_sm
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import is_hip, is_sail, is_sm100_supported
 from sglang.srt.utils.common import ceil_div
 
@@ -424,6 +425,7 @@ def _run_mega_routed(
     valid_rows: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     hidden_size = moe.config.hidden_size
+    fuse_routes = False
 
     routing = None
     if should_use_mega_gate(moe, hidden_states, forward_batch):
@@ -458,11 +460,25 @@ def _run_mega_routed(
                 input_ids_global,
             )
         else:
-            topk_output = moe.topk(
-                hidden_states,
-                router_logits,
-                **topk_kwargs,
+            topk_config = getattr(moe.topk, "topk_config", None)
+            fuse_routes = (
+                _is_sail
+                and forward_batch is not None
+                and _mega_moe_mma_type(moe.experts) == "fp4xfp4"
+                and topk_config is not None
+                and moe.num_fused_shared_experts == 0
+                and not is_expert_remapping_enabled()
+                and get_exec().moe.expert_distribution_recorder_mode is None
             )
+            if fuse_routes:
+                previous = topk_config.defer_padded_mask_to_megamoe
+                topk_config.defer_padded_mask_to_megamoe = True
+                try:
+                    topk_output = moe.topk(hidden_states, router_logits, **topk_kwargs)
+                finally:
+                    topk_config.defer_padded_mask_to_megamoe = previous
+            else:
+                topk_output = moe.topk(hidden_states, router_logits, **topk_kwargs)
         topk_ids = topk_output.topk_ids
         topk_weights = topk_output.topk_weights
         if valid_rows is not None:
@@ -477,6 +493,19 @@ def _run_mega_routed(
             if moe.routed_scaling_factor_fused_in_topk
             else float(moe.routed_scaling_factor)
         )
+
+    if fuse_routes:
+        from sglang.kernels.ops.moe.prepare_megamoe_routes import (
+            prepare_megamoe_routes,
+        )
+
+        topk_ids, topk_weights = prepare_megamoe_routes(
+            topk_ids,
+            topk_weights,
+            forward_batch.moe_num_token_non_padded(),
+            routed_scaling_factor,
+        )
+        routed_scaling_factor = 1.0
 
     return run_mega_routed_experts(
         moe.experts,
