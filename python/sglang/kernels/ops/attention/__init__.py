@@ -388,6 +388,16 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="attention.topk_transform_paged_v2_bf16",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.dsv4.topk:topk_transform_paged_v2_bf16",
+        capabilities=frozenset(
+            {CapabilityRequirement.sail(min_sm=(8, 9), max_sm=(8, 9))}
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="attention.topk_transform_kpool_v2",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.attention.dsv4.topk:topk_transform_kpool_v2",
