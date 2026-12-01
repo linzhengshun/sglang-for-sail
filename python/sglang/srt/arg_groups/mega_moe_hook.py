@@ -167,24 +167,6 @@ def _ppu_channelwise_fp8_routed_experts(hf_quant_config: dict) -> bool:
     return False
 
 
-def _validate_ppu_channelwise_fp8_eager(cfg, channelwise_fp8: bool) -> None:
-    if not channelwise_fp8 or not get_platform().is_ppu:
-        return
-
-    from sglang.srt.model_executor.cuda_graph_config import Backend
-
-    graph = cfg.cuda_graph_config
-    if (
-        graph is None
-        or graph.prefill.backend != Backend.DISABLED
-        or graph.decode.backend != Backend.DISABLED
-    ):
-        raise ValueError(
-            "PPU channelwise FP8 MegaMoE requires eager execution; "
-            "use --disable-cuda-graph."
-        )
-
-
 def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
     # Runs after speculative resolution so the decode / verify bound is final.
     cfg = resolving_view(server_args)
@@ -211,7 +193,6 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
     _validate_ppu_ultra_ep(
         cfg, model_arch, model_config.hf_quant_config, channelwise_fp8
     )
-    _validate_ppu_channelwise_fp8_eager(cfg, channelwise_fp8)
     if mega_moe_needs_token_budget(
         model_arch, model_config.hf_quant_config, cfg.quantization
     ):
