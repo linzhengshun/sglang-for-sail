@@ -84,7 +84,7 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
 from sglang.srt.models.deepseek_v2 import DeepseekV2ForCausalLM
 from sglang.srt.models.utils import WeightsMapper, apply_qk_norm
-from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
+from sglang.srt.runtime_context import get_exec, get_parallel, get_platform, get_stream
 from sglang.srt.utils import (
     add_prefix,
     cpu_has_amx_support,
@@ -1282,6 +1282,19 @@ class Glm4MoeForCausalLM(nn.Module):
 
 
 class GlmMoeDsaForCausalLM(DeepseekV2ForCausalLM):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if get_platform().is_ppu:
+            dense_mode = envs.SGLANG_PPU_DENSE_GEMM_MODE.get()
+            if dense_mode == "w8a8":
+                from sglang.srt.layers.quantization.ppu_dense_fp8 import (
+                    enable_ppu_dense_fp8,
+                )
+
+                enable_ppu_dense_fp8(self.model, glm=True)
+            elif dense_mode != "bf16":
+                raise ValueError(f"Unsupported GLM PPU dense GEMM mode: {dense_mode}")
+
     fused_shared_experts_architecture = "GlmMoeDsaForCausalLM"
     # Mapping from fused module names to their component weight names.
     # Required for quantization configs to correctly identify
@@ -1293,6 +1306,19 @@ class GlmMoeDsaForCausalLM(DeepseekV2ForCausalLM):
 
 
 class GlmMoeDsaForCausalLMNextN(DeepseekV3ForCausalLMNextN):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if get_platform().is_ppu:
+            dense_mode = envs.SGLANG_PPU_DENSE_GEMM_MODE.get()
+            if dense_mode == "w8a8":
+                from sglang.srt.layers.quantization.ppu_dense_fp8 import (
+                    enable_ppu_dense_fp8,
+                )
+
+                enable_ppu_dense_fp8(self.model, glm=True)
+            elif dense_mode != "bf16":
+                raise ValueError(f"Unsupported GLM PPU dense GEMM mode: {dense_mode}")
+
     # ModelConfig rewrites a GLM draft's architecture to this class's own name,
     # so the inherited DeepSeek name would never match what the gate compares.
     fused_shared_experts_architecture = "GlmMoeDsaForCausalLMNextN"
