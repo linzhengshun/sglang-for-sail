@@ -21,6 +21,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layer_boundary import layer_stack
@@ -37,7 +38,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
 from sglang.srt.models.glm4_moe import Glm4MoeDecoderLayer, Glm4MoeForCausalLM
 from sglang.srt.models.utils import WeightsMapper
-from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.runtime_context import get_parallel, get_platform, get_spec
 from sglang.srt.utils import add_prefix, is_npu
 
 logger = logging.getLogger(__name__)
@@ -164,6 +165,19 @@ class Glm4MoeForCausalLMNextN(Glm4MoeForCausalLM):
 
 
 class GlmMoeDsaForCausalLMNextN(DeepseekV3ForCausalLMNextN):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if get_platform().is_ppu:
+            dense_mode = envs.SGLANG_PPU_DENSE_GEMM_MODE.get()
+            if dense_mode == "w8a8":
+                from sglang.srt.layers.quantization.ppu_dense_fp8 import (
+                    enable_ppu_dense_fp8,
+                )
+
+                enable_ppu_dense_fp8(self.model, glm=True)
+            elif dense_mode != "bf16":
+                raise ValueError(f"Unsupported GLM PPU dense GEMM mode: {dense_mode}")
+
     # Mapping from fused module names to their component weight names.
     # Required for quantization configs to correctly identify
     # which layers should be skipped based on the exclude_modules/ignore list.

@@ -1306,19 +1306,6 @@ class GlmMoeDsaForCausalLM(DeepseekV2ForCausalLM):
 
 
 class GlmMoeDsaForCausalLMNextN(DeepseekV3ForCausalLMNextN):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        if get_platform().is_ppu:
-            dense_mode = envs.SGLANG_PPU_DENSE_GEMM_MODE.get()
-            if dense_mode == "w8a8":
-                from sglang.srt.layers.quantization.ppu_dense_fp8 import (
-                    enable_ppu_dense_fp8,
-                )
-
-                enable_ppu_dense_fp8(self.model, glm=True)
-            elif dense_mode != "bf16":
-                raise ValueError(f"Unsupported GLM PPU dense GEMM mode: {dense_mode}")
-
     # ModelConfig rewrites a GLM draft's architecture to this class's own name,
     # so the inherited DeepSeek name would never match what the gate compares.
     fused_shared_experts_architecture = "GlmMoeDsaForCausalLMNextN"
