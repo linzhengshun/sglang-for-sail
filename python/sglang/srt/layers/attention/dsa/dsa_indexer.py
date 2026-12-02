@@ -1677,6 +1677,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 q_scale_gate,
                 self._indexer_cos_sin_cache,
                 positions,
+                **({"weights_dtype": torch.bfloat16} if self.use_fp4 and is_sail() else {}),
             )
 
         # Two overlap stages: wq_b GEMM (alt) || wk_weights_proj GEMM (current),
@@ -1715,6 +1716,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             q_scale_gate,
             self._indexer_cos_sin_cache,
             positions,
+            **({"weights_dtype": torch.bfloat16} if self.use_fp4 and is_sail() else {}),
         )
         with torch.cuda.stream(self.alt_stream):
             self._fused_k_prepare_and_store(
