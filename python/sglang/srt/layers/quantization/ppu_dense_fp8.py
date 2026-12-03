@@ -6,7 +6,10 @@ import torch
 
 from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_quant_fp8
 from sglang.srt.layers.quantization.fp8_utils import gemm_nt_f8f8bf16
-from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+from sglang.srt.layers.quantization.unquant import (
+    UnquantizedEmbeddingMethod,
+    UnquantizedLinearMethod,
+)
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import get_device_sm
 
@@ -79,15 +82,22 @@ class PPUDenseFP8Method(UnquantizedLinearMethod):
             ).to(torch.bfloat16)
 
     def apply(self, layer, x, bias=None):
-        output = x.new_empty((*x.shape[:-1], layer.weight.shape[0]))
+        data = x[0] if isinstance(x, tuple) else x
+        output = data.new_empty(
+            (*data.shape[:-1], layer.weight.shape[0]), dtype=torch.bfloat16
+        )
         return self.apply_into(layer, x, output, bias)
 
     def apply_into(self, layer, x, output, bias=None):
-        if x.numel() == 0:
+        data = x[0] if isinstance(x, tuple) else x
+        if data.numel() == 0:
             return output
-        flat = x.reshape(-1, x.shape[-1]).contiguous()
-        q, scale = sglang_per_token_quant_fp8(flat)
-        shape = (flat.shape[0], layer.weight.shape[0])
+        if isinstance(x, tuple):
+            q, scale = x[:2]
+        else:
+            flat = x.reshape(-1, x.shape[-1]).contiguous()
+            q, scale = sglang_per_token_quant_fp8(flat)
+        shape = (q.shape[0], layer.weight.shape[0])
         target = (
             output.view(shape) if output.is_contiguous() else output.new_empty(shape)
         )
@@ -119,7 +129,7 @@ def enable_ppu_dense_fp8(layers, *, glm=False):
         "o_proj",
     }
     if glm:
-        projections.update(("q_b_proj", "eh_proj"))
+        projections.update(("q_b_proj", "eh_proj", "lm_head", "weights_proj", "wk_weights_proj", "wk"))
     parallel = get_parallel()
     replicated_q = set()
     if parallel.dcp_enabled and parallel.dcp_replicate_q_proj:
@@ -133,19 +143,33 @@ def enable_ppu_dense_fp8(layers, *, glm=False):
         }
     count = 0
     for name, layer in layers.named_modules():
-        indexer_query = glm and name.endswith(".indexer.wq_b")
-        if not indexer_query and (
-            name.rsplit(".", 1)[-1] not in projections or ".indexer." in name
+        leaf = name.rsplit(".", 1)[-1]
+        indexer_projection = glm and ".indexer." in name and leaf in (
+            "wq_b", "wk", "weights_proj", "wk_weights_proj"
+        )
+        router = glm and name.endswith(".mlp.gate")
+        if not router and not indexer_projection and (
+            leaf not in projections or ".indexer." in name
         ):
             continue
         if layer in replicated_q:
             continue
-        if type(getattr(layer, "quant_method", None)) is not UnquantizedLinearMethod:
+        method = getattr(layer, "quant_method", None)
+        if not router and type(method) not in (
+            UnquantizedLinearMethod, UnquantizedEmbeddingMethod
+        ):
             continue
-        weight = layer.weight
+        if leaf == "lm_head":
+            from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
+
+            if not isinstance(layer, ParallelLMHead):
+                continue
+        weight = getattr(layer, "weight", None)
+        if weight is None or weight.ndim != 2:
+            continue
         if (
             weight.dtype == torch.bfloat16
-            and weight.shape[0] >= 64
+            and weight.shape[0] > 0
             and weight.shape[1] % 16 == 0
         ):
             layer.quant_method = PPUDenseFP8Method()
