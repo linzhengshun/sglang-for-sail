@@ -207,8 +207,16 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
     channelwise_fp8 = model_arch in _PPU_CHANNELWISE_FP8_ARCHS and (
         _ppu_channelwise_fp8_routed_experts(model_config.hf_quant_config)
     )
+    native_mxfp4 = (
+        model_arch == "Glm5NextForConditionalGeneration"
+        and model_config.hf_quant_config.get("quant_method") == "mxfp4"
+    )
     _validate_ppu_ultra_ep(
-        cfg, model_arch, model_config.hf_quant_config, channelwise_fp8
+        cfg,
+        model_arch,
+        model_config.hf_quant_config,
+        channelwise_fp8,
+        native_mxfp4,
     )
     _validate_ppu_channelwise_fp8_eager(cfg, channelwise_fp8)
     if mega_moe_needs_token_budget(
@@ -224,6 +232,7 @@ def _validate_ppu_ultra_ep(
     model_arch: str,
     hf_quant_config: dict,
     channelwise_fp8: bool | None = None,
+    native_mxfp4: bool = False,
 ) -> None:
     from sglang.srt.layers.moe.ultra_ep_ppu import mega_moe_runtime
 
@@ -259,16 +268,19 @@ def _validate_ppu_ultra_ep(
         raise ValueError("UltraEP MegaMoE requires --disable-overlap-schedule.")
     if channelwise_fp8 is None:
         channelwise_fp8 = _ppu_channelwise_fp8_routed_experts(hf_quant_config)
+    channelwise_fp8 = bool(
+        channelwise_fp8
+        and hf_quant_config.get("quant_method") == "compressed-tensors"
+    )
     if (
         model_arch != "Glm5NextForConditionalGeneration"
-        or hf_quant_config.get("quant_method") != "compressed-tensors"
-        or not channelwise_fp8
+        or not (channelwise_fp8 or native_mxfp4)
         or not cfg.disable_shared_experts_fusion
         or cfg.enforce_shared_experts_fusion
     ):
         raise ValueError(
-            "UltraEP MegaMoE requires GLM-5.3-Flash channelwise FP8 and "
-            "--disable-shared-experts-fusion."
+            "UltraEP MegaMoE requires GLM-5.3-Flash channelwise FP8 or native "
+            "MXFP4 W4A4 experts, plus --disable-shared-experts-fusion."
         )
     if (
         cfg.enable_eplb

@@ -538,7 +538,9 @@ def run_mega_routed_experts(
 
     mma_type = _mega_moe_mma_type(experts)
     fp8_channelwise = mma_type == "fp8xfp8"
-    ultra_ep_manager = None
+    ultra_ep_manager = getattr(experts, "_ultra_ep_ppu_mega_manager", None)
+    if ultra_ep_manager is not None:
+        num_experts = ultra_ep_manager.num_global_physical_experts
     if fp8_channelwise:
         if not is_mega_moe_experts_ready(experts):
             raise RuntimeError(
@@ -552,9 +554,6 @@ def run_mega_routed_experts(
             or shared_l2_weights is not None
         ):
             raise ValueError("PPU FP8 MegaMoE requires separate shared experts.")
-        ultra_ep_manager = getattr(experts, "_ultra_ep_ppu_mega_manager", None)
-        if ultra_ep_manager is not None:
-            num_experts = ultra_ep_manager.num_global_physical_experts
 
     if _is_sail and activation == "swigluoai":
         activation = "swiglu_oai"
@@ -727,7 +726,7 @@ def run_mega_routed_experts(
                 "fp8xfp8": "fp8_fp8_mega_moe",
             }[mma_type]
             mega_moe_kernel = getattr(deep_gemm, kernel_name)
-            if fp8_channelwise:
+            if ultra_ep_manager is not None:
                 kernel_kwargs.update(replica_kwargs)
                 if weight_event is not None:
                     weight_event.current_stream_wait()

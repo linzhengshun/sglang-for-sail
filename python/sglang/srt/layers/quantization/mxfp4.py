@@ -1159,6 +1159,8 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                         raise ValueError("PPU MegaMoE does not support expert bias")
                     import deep_gemm
 
+                    from sglang.srt.layers.moe.ultra_ep_ppu import mega_moe_runtime
+
                     mma_type = self._mega_moe_mma_type
                     transform = deep_gemm.transform_weights_for_mega_moe
                     if mma_type == "fp8xfp4":
@@ -1184,6 +1186,13 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                     layer.w2_weight.data = l2_pair[0]
                     layer.w2_weight_scale.data = l2_pair[1]
                     layer._mega_moe_mma_type = mma_type
+                    if mega_moe_runtime.is_enabled():
+                        if mma_type != "fp4xfp4":
+                            raise ValueError(
+                                "UltraEP MXFP4 MegaMoE requires native W4A4 "
+                                "experts; disable the W4A8/W4A16 overrides."
+                            )
+                        mega_moe_runtime.register_physical_weights(layer)
                     layer._mega_moe_weights_built = True
                     layer._mxfp4_backend = "deep_gemm"
                     torch.cuda.empty_cache()

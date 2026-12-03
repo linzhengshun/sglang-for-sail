@@ -1,4 +1,4 @@
-"""UltraEP placement and replica pools for PPU channelwise FP8 MegaMoE."""
+"""UltraEP placement and replica pools for PPU MegaMoE."""
 
 from __future__ import annotations
 
@@ -62,7 +62,7 @@ def register_physical_weights(layer) -> None:
     num_master = layer.num_local_experts
     replicas = redundant_per_rank()
     if layer.num_experts != num_master * group.size() or num_master + replicas > 128:
-        raise ValueError("Invalid local master/replica geometry for FP8 MegaMoE")
+        raise ValueError("Invalid local master/replica geometry for MegaMoE")
 
     # Target and draft share the EP group but not the layer IDs or weight pools.
     key = (id(group), getattr(layer, "is_draft", False))
