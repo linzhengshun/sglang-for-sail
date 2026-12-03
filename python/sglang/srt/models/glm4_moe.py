@@ -1291,7 +1291,7 @@ class GlmMoeDsaForCausalLM(DeepseekV2ForCausalLM):
                     enable_ppu_dense_fp8,
                 )
 
-                enable_ppu_dense_fp8(self.model, glm=True)
+                enable_ppu_dense_fp8(self, glm=True)
             elif dense_mode != "bf16":
                 raise ValueError(f"Unsupported GLM PPU dense GEMM mode: {dense_mode}")
 

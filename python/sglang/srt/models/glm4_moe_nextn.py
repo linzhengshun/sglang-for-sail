@@ -165,6 +165,9 @@ class Glm4MoeForCausalLMNextN(Glm4MoeForCausalLM):
 
 
 class GlmMoeDsaForCausalLMNextN(DeepseekV3ForCausalLMNextN):
+    def set_lm_head_from_target(self, lm_head):
+        self.lm_head = lm_head
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         if get_platform().is_ppu:
@@ -174,7 +177,7 @@ class GlmMoeDsaForCausalLMNextN(DeepseekV3ForCausalLMNextN):
                     enable_ppu_dense_fp8,
                 )
 
-                enable_ppu_dense_fp8(self.model, glm=True)
+                enable_ppu_dense_fp8(self, glm=True)
             elif dense_mode != "bf16":
                 raise ValueError(f"Unsupported GLM PPU dense GEMM mode: {dense_mode}")
 
