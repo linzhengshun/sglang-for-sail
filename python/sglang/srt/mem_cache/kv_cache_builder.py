@@ -365,19 +365,23 @@ def build_kv_cache(
     retraction_backup = resolve_decode_retraction_backup(tp_worker=tp_worker)
 
     bypass_dsa_cp_prefix_cache = should_bypass_dsa_cp_prefix_cache(is_dsa=is_dsa)
+    arch = model_config.hf_config.architectures[0]
     # PPU reports SM89 through device_sm; do not broaden this GLM layout to CUDA.
+    # GLM-5.3-Flash reaches this layout through CP-TP group sharing; full GLM-5.3
+    # runs the ordinary interleave CP path. Both keep each rank's prefix stripe in
+    # the same logical order for this pool geometry.
     if (
         bypass_dsa_cp_prefix_cache
         and get_disagg().disaggregation_mode == "prefill"
         and get_disagg().disaggregation_transfer_backend == "mooncake"
-        and parallel.enable_cp_tp_group_sharing
+        and (parallel.enable_cp_tp_group_sharing or arch == "GlmMoeDsaForCausalLM")
         and parallel.attn_cp_size == parallel.moe_ep_size == 8
         and parallel.cp_strategy == "interleave"
         and not parallel.dcp_enabled
         and not parallel.enable_kv_cache_sharding
         and get_platform().is_ppu
         and get_platform().device_sm == 89
-        and model_config.hf_config.architectures[0] == "Glm5NextForConditionalGeneration"
+        and arch in ("Glm5NextForConditionalGeneration", "GlmMoeDsaForCausalLM")
         and page_size == 64 * get_dsa_index_kpool(model_config.hf_config)
     ):
         # Each interleave CP rank stores the prefix in the same logical order.
