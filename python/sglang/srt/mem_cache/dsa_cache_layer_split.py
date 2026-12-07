@@ -54,6 +54,22 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _valid_page_end(
+    page_indices: torch.Tensor, seq_len_tensor: torch.Tensor, page_size: int
+) -> torch.Tensor:
+    assert page_indices.ndim == 2
+    seq_lens = seq_len_tensor.reshape(-1)
+    assert seq_lens.numel() == page_indices.shape[0]
+    pages_per_request = (seq_lens + page_size - 1) // page_size
+    valid_pages = torch.arange(
+        page_indices.shape[1], device=page_indices.device
+    ).unsqueeze(0) < pages_per_request.unsqueeze(1)
+    pages = page_indices[valid_pages]
+    if pages.numel() == 0:
+        return torch.zeros(1, dtype=torch.int64, device=page_indices.device)
+    return pages.max().to(torch.int64).reshape(1) + 1
+
+
 class LayerSplitIndexKeyCache(IndexKeyCache):
     def __init__(self, pool: LayerSplitDSATokenToKVPool, index_buf_size: int):
         super().__init__(pool, index_buf_size)
@@ -140,6 +156,7 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
                 self.remote_buffer,
                 layer_id,
                 src_tensor=src_tensor,
+                ranges=self.pool._layer_broadcast_page_ranges,
             )
             self.remote_layer_id = layer_id
         return self.remote_buffer
@@ -208,6 +225,9 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         self.layer_shard_size = layer_shard_size
         self.layer_shard_enabled = True
         self.layer_broadcast_comm = None
+        self._layer_broadcast_forward_batch = None
+        self._layer_broadcast_page_ranges = None
+        self._layer_broadcast_token_ranges = None
         super().__init__(*args, **kwargs)
         # First global layer index owned by this rank (used by PD transfer to
         # label the contiguous owned-buffer range).
@@ -250,6 +270,30 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
 
     # ---- broadcast plumbing -----------------------------------------------
 
+    def prepare_layer_split_broadcast(
+        self,
+        forward_batch,
+        page_indices: torch.Tensor,
+        seq_len_tensor: torch.Tensor,
+    ) -> None:
+        if self._layer_broadcast_forward_batch is forward_batch:
+            return
+        page_end = _valid_page_end(page_indices, seq_len_tensor, self.page_size)
+        cp_group = get_parallel().attn_cp_group
+        torch.distributed.all_reduce(
+            page_end, op=torch.distributed.ReduceOp.MAX, group=cp_group.cpu_group
+        )
+        page_end = int(page_end.item())
+        page_ranges = [] if page_end == 0 else [(0, page_end)]
+        self._layer_broadcast_forward_batch = forward_batch
+        self._layer_broadcast_page_ranges = page_ranges
+        self._layer_broadcast_token_ranges = [
+            (start * self.page_size, end * self.page_size)
+            for start, end in page_ranges
+        ]
+        self.remote_kv_layer_id = None
+        self.index_key_cache.remote_layer_id = None
+
     def _init_layer_broadcast_comm(self) -> None:
         cp_group = get_parallel().attn_cp_group
         if cp_group.world_size <= 1 or cp_group.pynccl_comm is None:
@@ -274,12 +318,13 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         layer_id: int,
         src_tensor: Optional[torch.Tensor] = None,
         use_layer_broadcast_comm: bool = False,
+        ranges: Optional[list[tuple[int, int]]] = None,
     ) -> torch.Tensor:
         owner_rank = self._get_layer_owner_rank(layer_id)
-        if self.layer_shard_rank == owner_rank:
+        is_owner = self.layer_shard_rank == owner_rank
+        if is_owner:
             assert src_tensor is not None
-            if tensor.data_ptr() != src_tensor.data_ptr():
-                tensor.copy_(src_tensor)
+        ranges = [(0, tensor.shape[0])] if ranges is None else ranges
 
         cp_group = get_parallel().attn_cp_group
         comm = (
@@ -294,11 +339,22 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             # stale remote buffers, corrupting layer-split attention. Mirror the
             # standard usage in parallel_state.py.
             with comm.change_state(enable=True):
-                comm.broadcast(tensor, src=owner_rank)
+                for start, end in ranges:
+                    dst = tensor[start:end]
+                    if (
+                        is_owner
+                        and dst.data_ptr() != src_tensor[start:end].data_ptr()
+                    ):
+                        dst.copy_(src_tensor[start:end])
+                    comm.broadcast(dst, src=owner_rank)
         else:
-            torch.distributed.broadcast(
-                tensor, src=owner_rank, group=cp_group.cpu_group
-            )
+            for start, end in ranges:
+                dst = tensor[start:end]
+                if is_owner and dst.data_ptr() != src_tensor[start:end].data_ptr():
+                    dst.copy_(src_tensor[start:end])
+                torch.distributed.broadcast(
+                    dst, src=owner_rank, group=cp_group.cpu_group
+                )
         return tensor
 
     # ---- buffer allocation (owned-only + remote scratch) ------------------
@@ -463,6 +519,7 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         layer_id: int,
         layer_transfer_counter: Optional[LayerDoneCounter] = None,
         layer_transfer_idx: Optional[int] = None,
+        forward_batch=None,
     ) -> None:
         """Kick off an async owner-broadcast of ``layer_id``'s latent KV.
 
@@ -470,6 +527,14 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         ready by the time a non-owner rank reads it (see the prefetch wiring in
         ``DeepseekV2DecoderLayer``).
         """
+        if (
+            forward_batch is not None
+            and self._layer_broadcast_forward_batch is not forward_batch
+        ):
+            self._layer_broadcast_forward_batch = forward_batch
+            self._layer_broadcast_page_ranges = None
+            self._layer_broadcast_token_ranges = None
+            self.remote_kv_layer_id = None
         if self.remote_kv_layer_id == layer_id:
             return
         if self.pending_remote_kv_broadcast:
@@ -487,6 +552,7 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
                 layer_id,
                 src_tensor=src_tensor,
                 use_layer_broadcast_comm=True,
+                ranges=self._layer_broadcast_token_ranges,
             )
             self.remote_kv_layer_id = layer_id
             return
@@ -500,6 +566,7 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
                 layer_id,
                 src_tensor=src_tensor,
                 use_layer_broadcast_comm=True,
+                ranges=self._layer_broadcast_token_ranges,
             )
         self.pending_remote_kv_layer_id = layer_id
         self.pending_remote_kv_broadcast = True
@@ -519,6 +586,7 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
                 layer_id,
                 src_tensor=src_tensor,
                 use_layer_broadcast_comm=True,
+                ranges=self._layer_broadcast_token_ranges,
             )
             self.remote_kv_layer_id = layer_id
         return self.remote_kv_buffer

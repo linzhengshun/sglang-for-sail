@@ -432,7 +432,7 @@ def maybe_prefetch_next_full_attention_kv(
 
     prefetch_kv_buffer = getattr(get_token_to_kv_pool(), "prefetch_kv_buffer", None)
     if prefetch_kv_buffer is not None:
-        prefetch_kv_buffer(next_full_attention_layer_id)
+        prefetch_kv_buffer(next_full_attention_layer_id, forward_batch=forward_batch)
 
 
 def fp8_mqa_logits_ceil_to_ue8m0(x: torch.Tensor) -> torch.Tensor:
