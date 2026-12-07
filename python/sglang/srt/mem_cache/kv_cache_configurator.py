@@ -2403,6 +2403,23 @@ class KVCacheConfigurator:
             dsa_cp_layer_shard_size,
         ) = get_glm_dsa_cp_layer_shard_info(self)
         pool_kwargs = {}
+        # Resolve the FP4 indexer-cache layout once. The DSA indexer decides
+        # ``use_fp4`` independently (env + SM check in dsa_indexer), so every
+        # DSA pool that backs its index-K cache must be built with the same
+        # layout. The layer-split pool used to be constructed without this flag,
+        # so its cache stayed in the FP8 layout (head_dim + scales per token)
+        # while the indexer ran the FP4 path (head_dim/2 packed + ue8m0 scales).
+        # The width mismatch surfaced inside the MQA-logits kernel as
+        # "Q and K head_dim must match".
+        from sglang.kernels.ops.attention.dsa.triton_kernel import (
+            is_fp4_indexer_cache_enabled,
+        )
+
+        use_fp4_indexer = (
+            current_platform.is_sail()
+            and get_dsa_index_kpool(self.model_config.hf_config) == 1
+            and is_fp4_indexer_cache_enabled()
+        )
         if self.kv_shard_rank is not None:
             if dsa_cp_layer_shard_rank is not None or get_memory().enable_hisparse:
                 raise ValueError(
@@ -2433,17 +2450,12 @@ class KVCacheConfigurator:
             PoolCls = LayerSplitDSATokenToKVPool
             pool_kwargs["layer_shard_rank"] = dsa_cp_layer_shard_rank
             pool_kwargs["layer_shard_size"] = dsa_cp_layer_shard_size
+            # Keep the sharded index-K cache in the same layout the indexer
+            # computes in (see the ``use_fp4_indexer`` resolution above).
+            pool_kwargs["use_fp4_indexer"] = use_fp4_indexer
         else:
             PoolCls = dsa_pool_class
-            from sglang.kernels.ops.attention.dsa.triton_kernel import (
-                is_fp4_indexer_cache_enabled,
-            )
-
-            pool_kwargs["use_fp4_indexer"] = (
-                current_platform.is_sail()
-                and get_dsa_index_kpool(self.model_config.hf_config) == 1
-                and is_fp4_indexer_cache_enabled()
-            )
+            pool_kwargs["use_fp4_indexer"] = use_fp4_indexer
         if self.loc_space_scale > 1:
             pool_kwargs["dcp_replicated"] = True
         if _should_elide_dsa_index_k(is_draft_worker=self.is_draft_worker):
