@@ -104,7 +104,7 @@ class TestKimiK31CpTpGroupSharing(CustomTestCase):
 
 
 class TestGlmCpTpGroupSharing(CustomTestCase):
-    """PD EP8 is admitted only for the ported PPU SM89/Mooncake RDMA layout."""
+    """PD EP == attention CP is admitted only for the ported PPU SM89/Mooncake RDMA layout."""
 
     def _pd_args(self, **kwargs):
         return _args(
@@ -137,6 +137,10 @@ class TestGlmCpTpGroupSharing(CustomTestCase):
                     self.assertTrue(view.enable_cp_tp_group_sharing)
                     # Runtime resolution must not overwrite the user's input record.
                     self.assertFalse(args.enable_cp_tp_group_sharing)
+
+    def test_pd_ep4_cp4_prefill_resolves_sharing(self):
+        args = self._pd_args(tp_size=4, attn_cp_size=4, ep_size=4)
+        self.assertTrue(_resolve(args, _GLM).enable_cp_tp_group_sharing)
 
     def test_pd_uses_resolved_ep_but_does_not_admit_normalized_tcp_alias(self):
         args = self._pd_args(ep_size=1)
@@ -209,7 +213,6 @@ class TestGlmCpTpGroupSharing(CustomTestCase):
             ),
             ({"ep_size": 4}, "ep-size > 1"),
             ({"tp_size": 4, "attn_cp_size": 4}, "ep-size > 1"),
-            ({"tp_size": 4, "attn_cp_size": 4, "ep_size": 4}, "ep-size > 1"),
             ({"attn_cp_size": 4}, "attn-cp-size == --tp-size"),
             ({"nnodes": 2}, "ep-size > 1"),
             ({"pp_size": 2}, "pp-size > 1"),

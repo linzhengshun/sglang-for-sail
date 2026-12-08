@@ -41,7 +41,7 @@ def _ppu_mooncake_ep_enabled(server_args: Any, cfg: Any, view: Any) -> bool:
         and envs.MOONCAKE_PROTOCOL.get().lower() == "rdma"
         and "MC_FORCE_TCP" not in os.environ
         and cfg.nnodes == 1
-        and view.ep_size == view.attn_cp_size == 8
+        and view.ep_size == view.attn_cp_size
         and not cfg.enable_pd_role_switch
         and not cfg.enable_unified_memory
         and (cfg.speculative_algorithm or "").upper() in ("", "NEXTN", "EAGLE")
