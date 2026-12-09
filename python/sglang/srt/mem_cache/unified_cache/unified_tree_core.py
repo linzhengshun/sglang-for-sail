@@ -1093,6 +1093,23 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         prefix_chunks.reverse()
         return torch.cat(prefix_chunks)
 
+    def collect_full_host_indices(
+        self, from_node_id: NodeId, until_node_id: NodeId
+    ) -> torch.Tensor:
+        """Concatenate FULL host values in root order."""
+        until_node = self.node_by_id(until_node_id)
+        prefix_chunks: list[torch.Tensor] = []
+        node = self.node_by_id(from_node_id)
+        while node is not until_node:
+            value = node.component_data[BASE_COMPONENT_TYPE].host_value
+            assert value is not None
+            prefix_chunks.append(value)
+            node = node.parent
+        if not prefix_chunks:
+            return self._empty_device_indices
+        prefix_chunks.reverse()
+        return torch.cat(prefix_chunks)
+
     def _touch_node(self, node: UnifiedTreeNode):
         node.last_access_time = get_and_increase_time_counter()
         if node != self.root_node:

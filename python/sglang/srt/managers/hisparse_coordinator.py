@@ -38,7 +38,7 @@ else:
 
 from sglang.srt.configs.model_config import dsa_layer_skips_topk, is_deepseek_dsa
 from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.schedule_batch import FINISH_ABORT, Req
 from sglang.srt.mem_cache.allocator.hisparse import (
     DeepSeekV4HiSparseTokenToKVPoolAllocator,
     HiSparseTokenToKVPoolAllocator,
@@ -341,9 +341,7 @@ class HiSparseSpecSwapManager:
                 coordinator.req_to_host_pool_allocated_len[req_pool_idx]
             )
             if req.kv.kv_allocated_len > allocated_len:
-                coordinator.mem_pool_host.alloc_paged_token_slots(
-                    coordinator.req_to_host_pool,
-                    coordinator.req_to_host_pool_allocated_len,
+                coordinator.alloc_host_slots(
                     req_pool_idx,
                     allocated_len,
                     req.kv.kv_allocated_len - allocated_len,
@@ -546,6 +544,7 @@ class HiSparseCoordinator:
         swap_in_block_size: int = 960,
         shared_index_layers: Optional[List[bool]] = None,
         num_draft_tokens: int = 0,
+        host_pool_group=None,
     ):
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
@@ -563,6 +562,7 @@ class HiSparseCoordinator:
                 "copy."
             )
         self.compress_ratio = self.token_to_kv_pool_allocator.compress_ratio
+        self.hicache = None
 
         kvcache = self.token_to_kv_pool_allocator.get_kvcache()
         self.is_dsv4_hisparse = isinstance(
@@ -615,22 +615,27 @@ class HiSparseCoordinator:
                 self.item_size_bytes = self.mem_pool_device.bytes_per_token_k
             else:
                 self.mem_pool_device: HiSparseDSATokenToKVPool = kvcache
-                self.mem_pool_host = MLATokenToKVPoolHost(
-                    buffer_info=self.mem_pool_device.get_device_pool_infos()[
-                        0
-                    ].buffer_info,
-                    device_capacity_tokens=self.mem_pool_device.size
-                    if self.mem_pool_device.host_capacity_tokens is None
-                    else self.mem_pool_device.host_capacity_tokens,
-                    start_layer=self.mem_pool_device.start_layer,
-                    end_layer=self.mem_pool_device.end_layer,
-                    target_layer_num=self.mem_pool_device.layer_num,
-                    host_to_device_ratio=host_to_device_ratio,
-                    host_size=0,
-                    page_size=self.mem_pool_device.page_size,
-                    layout="layer_first",
-                    override_kv_cache_dim=self.mem_pool_device.kv_cache_dim,
-                )
+                if host_pool_group is None:
+                    self.mem_pool_host = MLATokenToKVPoolHost(
+                        buffer_info=self.mem_pool_device.get_device_pool_infos()[
+                            0
+                        ].buffer_info,
+                        device_capacity_tokens=self.mem_pool_device.size
+                        if self.mem_pool_device.host_capacity_tokens is None
+                        else self.mem_pool_device.host_capacity_tokens,
+                        start_layer=self.mem_pool_device.start_layer,
+                        end_layer=self.mem_pool_device.end_layer,
+                        target_layer_num=self.mem_pool_device.layer_num,
+                        host_to_device_ratio=host_to_device_ratio,
+                        host_size=0,
+                        page_size=self.mem_pool_device.page_size,
+                        layout="layer_first",
+                        override_kv_cache_dim=self.mem_pool_device.kv_cache_dim,
+                    )
+                else:
+                    from sglang.srt.mem_cache.hicache_storage import PoolName
+
+                    self.mem_pool_host = host_pool_group.get_pool(PoolName.KV)
                 self.item_size_bytes = self.mem_pool_host.token_stride_size
         self.page_size = self.mem_pool_device.page_size
 
@@ -662,6 +667,15 @@ class HiSparseCoordinator:
         self.req_to_host_pool_allocated_len = torch.zeros(
             max_num_req_slots, dtype=torch.int64, device="cpu"
         )
+        if host_pool_group is not None:
+            from sglang.srt.mem_cache.hisparse_hicache import HiSparseHiCache
+
+            self.hicache = HiSparseHiCache(
+                host_pool_group=host_pool_group,
+                req_to_token_pool=req_to_token_pool,
+                req_to_host_pool=self.req_to_host_pool,
+                req_to_host_pool_allocated_len=self.req_to_host_pool_allocated_len,
+            )
 
         self.write_staging_stream = device_module.Stream()
         self.decode_backup_stream = device_module.Stream()
@@ -804,6 +818,25 @@ class HiSparseCoordinator:
     def set_decode_producer_stream(self, stream) -> None:
         self.decode_producer_stream = stream
 
+    def bind_hicache(self, tree_cache) -> None:
+        if getattr(self, "hicache", None) is not None:
+            self.hicache.bind(tree_cache)
+
+    def alloc_host_slots(
+        self, req_pool_idx: int, start_pos: int, num_tokens: int
+    ) -> torch.Tensor:
+        if getattr(self, "hicache", None) is not None:
+            return self.hicache.alloc_paged_token_slots(
+                req_pool_idx, start_pos=start_pos, num_tokens=num_tokens
+            )
+        return self.mem_pool_host.alloc_paged_token_slots(
+            self.req_to_host_pool,
+            self.req_to_host_pool_allocated_len,
+            req_pool_idx,
+            start_pos,
+            num_tokens,
+        )
+
     def allocate_spec_scratch(self, req_pool_indices: List[int]) -> None:
         for req_pool_idx in req_pool_indices:
             self.spec_swap.allocate_scratch(req_pool_idx)
@@ -816,7 +849,8 @@ class HiSparseCoordinator:
         if self.enable_prefetch:
             # Skip-layer copies read the pinned host pool on the prefetch stream.
             self.prefetch_stream.synchronize()
-        self.mem_pool_host.destroy()
+        if getattr(self, "hicache", None) is None:
+            self.mem_pool_host.destroy()
 
     def get_token_stats(self) -> HiSparseTokenStats:
         device_allocator = self.token_to_kv_pool_allocator.hisparse_attn_allocator
@@ -848,9 +882,7 @@ class HiSparseCoordinator:
         )
 
         prefill_len = len(device_indices)
-        host_indices = self.mem_pool_host.alloc_paged_token_slots(
-            self.req_to_host_pool,
-            self.req_to_host_pool_allocated_len,
+        host_indices = self.alloc_host_slots(
             req.kv.req_pool_idx,
             0,
             prefill_len,
@@ -889,6 +921,8 @@ class HiSparseCoordinator:
           but here the buffer is empty.
         """
         self.alloc_device_buffer(req)
+        if getattr(self, "hicache", None) is not None:
+            self.hicache.restore_prefix(req)
 
         host_len = self.host_token_len(req.kv.kv_allocated_len)
         if host_len <= self.device_buffer_size:
@@ -1222,13 +1256,7 @@ class HiSparseCoordinator:
         for i in backup_indices:
             req_idx = int(req_pool_indices_cpu[i])
             start_pos = (int(seq_lens_cpu[i]) - 1) // self.compress_ratio - 1
-            host_locs = self.mem_pool_host.alloc_paged_token_slots(
-                self.req_to_host_pool,
-                self.req_to_host_pool_allocated_len,
-                req_idx,
-                start_pos,
-                1,
-            )
+            host_locs = self.alloc_host_slots(req_idx, start_pos, 1)
             host_locs_list.append(host_locs)
         host_locs = torch.cat(host_locs_list)
 
@@ -1380,13 +1408,16 @@ class HiSparseCoordinator:
         self.token_to_kv_pool_allocator.free_hisparse(allocated_locs)
 
         # Free host memory that was allocated during admit_request_into_staging
-        host_indices = self.mem_pool_host.allocated_host_indices(
-            self.req_to_host_pool,
-            req.kv.req_pool_idx,
-            self.req_to_host_pool_allocated_len[req.kv.req_pool_idx],
-        )
-        if host_indices.numel() > 0:
-            self.mem_pool_host.free(host_indices)
+        if getattr(self, "hicache", None) is not None:
+            self.hicache.finish(req, cache=False)
+        else:
+            host_indices = self.mem_pool_host.allocated_host_indices(
+                self.req_to_host_pool,
+                req.kv.req_pool_idx,
+                self.req_to_host_pool_allocated_len[req.kv.req_pool_idx],
+            )
+            if host_indices.numel() > 0:
+                self.mem_pool_host.free(host_indices)
         self.req_to_host_pool[req.kv.req_pool_idx, :] = -1
         self.req_to_host_pool_allocated_len[req.kv.req_pool_idx] = 0
         self._skip_first_backup[req.kv.req_pool_idx] = False
@@ -1397,9 +1428,9 @@ class HiSparseCoordinator:
         if req.hisparse_staging:
             self.abort_staging_request(req)
         else:
-            self.request_finished(req)
+            self.request_finished(req, cache=False)
 
-    def request_finished(self, req: Req):
+    def request_finished(self, req: Req, cache: Optional[bool] = None):
         # release resources only after the execution of a potential overlapped batch
         if self.decode_producer_stream is not None:
             device_module.current_stream().wait_stream(self.decode_producer_stream)
@@ -1413,6 +1444,15 @@ class HiSparseCoordinator:
         # re-frees them (double-free into the page allocator's free list).
         allocated_len = req.kv.kv_allocated_len
         req_pool_idx = req.kv.req_pool_idx
+        if getattr(self, "hicache", None) is not None:
+            if cache is None:
+                cache = (
+                    req.finished()
+                    and not isinstance(req.finished_reason, FINISH_ABORT)
+                    and not req.skip_radix_cache_insert
+                    and int(self.req_device_buffer_size[req_pool_idx]) > 0
+                )
+            self.hicache.finish(req, cache=cache)
         allocated_locs = self.req_to_token_pool.req_to_token[
             req_pool_idx, :allocated_len
         ]
@@ -1445,13 +1485,14 @@ class HiSparseCoordinator:
             # owned by release_kv_cache; only release our separate workspace.
             self.spec_swap.free_unrotated_scratch(req_pool_idx)
 
-        host_indices = self.mem_pool_host.allocated_host_indices(
-            self.req_to_host_pool,
-            req.kv.req_pool_idx,
-            self.req_to_host_pool_allocated_len[req.kv.req_pool_idx],
-        )
-        if host_indices.numel() > 0:
-            self.mem_pool_host.free(host_indices)
+        if getattr(self, "hicache", None) is None:
+            host_indices = self.mem_pool_host.allocated_host_indices(
+                self.req_to_host_pool,
+                req.kv.req_pool_idx,
+                self.req_to_host_pool_allocated_len[req.kv.req_pool_idx],
+            )
+            if host_indices.numel() > 0:
+                self.mem_pool_host.free(host_indices)
 
         # clear req info
         self.req_device_buffer_tokens[:, req.kv.req_pool_idx, :] = -1

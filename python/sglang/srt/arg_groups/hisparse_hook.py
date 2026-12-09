@@ -8,6 +8,7 @@ from sglang.srt.arg_groups.overrides import (
     resolved_view,
     resolving_view,
 )
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform
 
 if TYPE_CHECKING:
@@ -84,6 +85,53 @@ def validate_hisparse_feature_combos(server_args: ServerArgs) -> None:
         raise ValueError("--enable-hisparse does not support --enable-mixed-chunk yet.")
 
 
+def validate_hisparse_hicache(
+    server_args: ServerArgs, *, is_dsa: bool, is_v4: bool, is_m3: bool
+) -> None:
+    cfg = resolving_view(server_args)
+    if not cfg.enable_hierarchical_cache:
+        assert cfg.disable_radix_cache, (
+            "Hierarchical sparse attention currently requires --disable-radix-cache."
+        )
+        return
+
+    unsupported = []
+    if cfg.disaggregation_mode != "decode":
+        unsupported.append("non-decode instances")
+    if not cfg.disaggregation_decode_enable_radix_cache:
+        unsupported.append("decode without --disaggregation-decode-enable-radix-cache")
+    if cfg.disaggregation_transfer_backend != "mooncake":
+        unsupported.append("non-Mooncake transfer")
+    if cfg.hicache_host_memory_mode != "cache":
+        unsupported.append("non-cache host memory")
+    if cfg.hicache_write_policy != "write_through":
+        unsupported.append("non-write-through HiCache")
+    if cfg.hicache_mem_layout != "layer_first":
+        unsupported.append("non-layer_first HiCache layout")
+    if cfg.hicache_storage_backend is not None:
+        unsupported.append("HiCache L3 storage")
+    if cfg.hicache_ratio is None and cfg.hicache_size <= 0:
+        unsupported.append("HiCache auto-sizing (set --hicache-ratio or --hicache-size)")
+    if cfg.dcp_size != 1:
+        unsupported.append("DCP")
+    if cfg.disaggregation_decode_enable_offload_kvcache:
+        unsupported.append("the separate decode KV offload manager")
+    if cfg.enable_pd_role_switch:
+        unsupported.append("PD role switching")
+    if envs.SGLANG_DISAGG_STAGING_BUFFER.get():
+        unsupported.append("PD staging buffers")
+    if envs.SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND.get() != "python":
+        unsupported.append("non-Python TreeCore")
+    if is_v4 or is_m3 or not is_dsa:
+        unsupported.append("non-DSA HiSparse pools")
+    if unsupported:
+        raise ValueError(
+            "HiCache + HiSparse currently supports only PD Decode L2 host-prefix "
+            "reuse with Mooncake, explicit host sizing, write_through layer_first "
+            "cache and Python TreeCore; unsupported: " + ", ".join(unsupported)
+        )
+
+
 def validate_hisparse(server_args: ServerArgs) -> None:
     """Validate --enable-hisparse constraints (model class, radix cache, DSA backend)."""
 
@@ -106,8 +154,11 @@ def validate_hisparse(server_args: ServerArgs) -> None:
         "models (e.g., DeepSeek V3.2, GLM-5), DeepSeek V4, and MiniMax M3 now. "
     )
 
-    assert cfg.disable_radix_cache, (
-        "Hierarchical sparse attention currently requires --disable-radix-cache."
+    validate_hisparse_hicache(
+        server_args,
+        is_dsa=is_deepseek_dsa(hf_config),
+        is_v4=is_v4_hisparse,
+        is_m3=is_m3_hisparse,
     )
     validate_hisparse_feature_combos(server_args)
 

@@ -163,6 +163,7 @@ def _bind_root_prefix(req: Req, tree_cache: BasePrefixCache) -> None:
     req.best_match_node = req.last_node
     req.lock = None
     req.kv.cache_protected_len = 0
+    req.kv.pd_decode_prefix_len = 0
     req.kv.cache_inserted_len = 0
     req.num_matched_prefix_tokens = 0
     req.host_hit_length = 0
@@ -626,6 +627,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         kv_data_ptrs, kv_data_lens, kv_item_lens = get_kv_transfer_buf_infos(
             transfer_kv_pool
         )
+        if (
+            self.scheduler.enable_hisparse
+            and self.scheduler.hisparse_coordinator.hicache is not None
+        ):
+            target_layers = self.scheduler.hisparse_coordinator.mem_pool_device.layer_num
+            kv_data_ptrs = kv_data_ptrs[:target_layers]
+            kv_data_lens = kv_data_lens[:target_layers]
+            kv_item_lens = kv_item_lens[:target_layers]
         kv_data_mem_kinds = (
             ["DRAM"] * len(kv_data_ptrs)
             if self.scheduler.enable_hisparse
@@ -1516,7 +1525,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 # (L1 + L2 host hit + L3 storage hit), sent as PD
                 # protocol's `decode_prefix_len`. The [prefix_len, total)
                 # gap is filled by HiCache loadback later.
-                prefix_len = prefix_match.l1_prefix_len
+                prefix_len = (
+                    0 if self.scheduler.enable_hisparse else prefix_match.l1_prefix_len
+                )
                 total_prefix_len = prefix_match.decode_prefix_len
 
                 fill_len = self._pre_alloc_fill_len(decode_req.req)
@@ -1621,12 +1632,15 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 prefix_indices,
                 prefix_len,
                 total_prefix_len,
+                host_node=(
+                    prefix_match.last_host_node if prefix_match is not None else None
+                ),
             )
             decode_req.prefix_match = prefix_match
             hisparse_req_budget -= 1
             # Recompute from actual pool state for the next queue entry.
             # This accounts for page rounding and newly locked evictable cache.
-            if prefix_match is not None:
+            if prefix_match is not None and not self.scheduler.enable_hisparse:
                 reserved_restore_tokens += prefix_match.restore_token_count
             full_allocatable_tokens = self._allocatable_token_budgets(
                 retractable_tokens=retractable_tokens,
@@ -1641,7 +1655,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     count_retracted=True,
                     extra_reserved_reqs=num_device_preallocated + 1,
                 )
-            decode_req.req.kv.cache_protected_len = total_prefix_len
+            decode_req.req.kv.cache_protected_len = (
+                0 if self.scheduler.enable_hisparse else total_prefix_len
+            )
 
             page_size = self.token_to_kv_pool_allocator.page_size
             kv_transfer_page_size = page_size
@@ -1656,7 +1672,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     "hisparse_page_size",
                     page_size,
                 )
-                kv_indices = dst_kv_indices[: origin_input_len - prefix_len]
+                kv_indices = dst_kv_indices[: origin_input_len - total_prefix_len]
             else:
                 # Only send delta indices (beyond prefix) to prefill.
                 kv_indices = (
@@ -1807,7 +1823,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 # the independently allocated target host page IDs.
                 full_kv_indices = self.req_to_token_pool.req_to_token[
                     decode_req.req.kv.req_pool_idx,
-                    prefix_len:origin_input_len,
+                    total_prefix_len:origin_input_len,
                 ]
                 device_page_indices = kv_to_page_indices(
                     full_kv_indices,
@@ -2248,6 +2264,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         prefix_indices: Optional[torch.Tensor] = None,
         prefix_len: Optional[int] = None,
         total_prefix_len: Optional[int] = None,
+        host_node=None,
     ) -> torch.Tensor:
         """Pre-allocate the memory for req_to_token and token_kv_pool.
 
@@ -2327,12 +2344,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 logger.warning("%s", reclaim_error)
 
         if self.scheduler.enable_hisparse:
-            # HiSparse is incompatible with decode-side L1 radix cache. Keep
-            # this path on the upstream full-allocation semantics.
             assert prefix_len == 0
-
-            # Direct-to-host path: only allocate logical indices (no hisparse
-            # device indices) and allocate host indices for RDMA destination.
             coordinator = self.scheduler.hisparse_coordinator
             kv_loc = alloc_for_decode_prealloc_hisparse(
                 allocator,
@@ -2341,14 +2353,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 uses_swa_tail=uses_swa_tail,
                 swa_tail_len=swa_tail_len,
             )
-            # Allocate host indices for the RDMA transfer target.
-            host_indices = coordinator.mem_pool_host.alloc_paged_token_slots(
-                coordinator.req_to_host_pool,
-                coordinator.req_to_host_pool_allocated_len,
+            host_start = 0
+            if coordinator.hicache is not None:
+                coordinator.hicache.borrow_prefix(
+                    req, host_node=host_node, prefix_len=total_prefix_len
+                )
+                host_start = total_prefix_len
+            host_len = coordinator.host_token_len(fill_len)
+            host_indices = coordinator.alloc_host_slots(
                 req.kv.req_pool_idx,
-                0,
-                coordinator.host_token_len(fill_len),
+                host_start,
+                host_len - host_start,
             )
+            req.kv.pd_decode_prefix_len = total_prefix_len
         else:
             kv_loc = self._alloc_for_decode_prealloc(
                 allocator,
@@ -2376,10 +2393,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             f"req={req.rid}"
         )
 
+        write_start = 0 if self.scheduler.enable_hisparse else total_prefix_len
         self.req_to_token_pool.write(
             (
                 req.kv.req_pool_idx,
-                slice(total_prefix_len, total_prefix_len + len(kv_loc)),
+                slice(write_start, write_start + len(kv_loc)),
             ),
             kv_loc,
         )
@@ -2785,7 +2803,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         return
 
     def _pollers(self) -> list:
-        if self.scheduler.enable_decode_hicache:
+        if self.scheduler.enable_decode_hicache and not self.scheduler.enable_hisparse:
             return [HiCacheRestoreGatedKVReceiver(dr) for dr in self.queue]
         return [dr.kv_receiver for dr in self.queue]
 
@@ -2820,7 +2838,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
     def _release_request(self, decode_req: DecodeRequest) -> None:
         # HiSparse host pages are the transfer destination; free them with the KV.
         if self.scheduler.enable_hisparse:
-            self.scheduler.hisparse_coordinator.request_finished(decode_req.req)
+            self.scheduler.hisparse_coordinator.request_finished(
+                decode_req.req, cache=False
+            )
         if self.enable_host_receive:
             discard_kv_cache_backup(decode_req.req, self.tree_cache, "host_pool")
             if decode_req.host_staged:
@@ -2842,7 +2862,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         if not self.queue:
             return []
 
-        if self.scheduler.enable_decode_hicache:
+        if self.scheduler.enable_decode_hicache and not self.scheduler.enable_hisparse:
             self._process_hicache_local_restores(
                 [
                     decode_req
@@ -3320,7 +3340,11 @@ class SchedulerDisaggregationDecodeMixin:
             # The tree cache owns [0, cache_protected_len): the prefix this
             # decode promised at bootstrap, so prefill sent and digested only
             # what follows it.
-            start_idx = req.kv.cache_protected_len
+            start_idx = (
+                req.kv.pd_decode_prefix_len
+                if self.scheduler.enable_hisparse
+                else req.kv.cache_protected_len
+            )
             page_indices_gpu = page_indices_for_request(
                 self, req, seq_len, start_idx=start_idx
             )
@@ -3376,6 +3400,8 @@ class SchedulerDisaggregationDecodeMixin:
             status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
         )
         self.output_streamer.stream_output([req], req.return_logprob)
+        if getattr(self, "enable_hisparse", False):
+            self.hisparse_coordinator.request_finished(req, cache=False)
         release_kv_cache(req, self.tree_cache, checkpoint=False)
         if self.metrics_reporter.enable_metrics:
             self.metrics_collector.increment_transfer_failed_reqs()

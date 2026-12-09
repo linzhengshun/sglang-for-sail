@@ -961,6 +961,9 @@ class ReqKvInfo:
     cache_inserted_len: int = 0
     kv_committed_len: int = 0  # KV content committed up to here, <= kv_allocated_len
     kv_allocated_len: int = 0
+    # PD suffix starts here for HiSparse host-prefix borrowing. Unlike
+    # cache_protected_len, this does not transfer logical device-page ownership.
+    pd_decode_prefix_len: int = 0
 
     # SWA slots in [swa_dead_lo(page_size), get_evicted_seqlen(SWA)) are freed.
     swa_evict_floor: int = 0  # [0, here) never window-evicted (prefill-aware SWA)
@@ -2056,6 +2059,7 @@ class Req(ReqDllmMixin):
         self.indexer_topk = None
         self.last_node = None
         self.kv.cache_protected_len = 0
+        self.kv.pd_decode_prefix_len = 0
         self.kv.cache_inserted_len = 0
         self.kv_rotation_base = None
         self.num_matched_prefix_tokens = 0

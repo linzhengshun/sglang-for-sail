@@ -56,6 +56,7 @@ class HiSparseDSATokenToKVPool(DSATokenToKVPool):
         skip_topk_layers: Optional[list[bool]] = None,
         kv_scale_pow2: bool = False,
         host_to_device_ratio: int = 2,
+        use_fp4_indexer: bool = False,
     ):
         super().__init__(
             size=size,
@@ -77,6 +78,7 @@ class HiSparseDSATokenToKVPool(DSATokenToKVPool):
             max_running_requests=max_running_requests,
             skip_topk_layers=skip_topk_layers,
             kv_scale_pow2=kv_scale_pow2,
+            use_fp4_indexer=use_fp4_indexer,
         )
         self.bytes_per_token = self.kv_cache_dim * self.dtype.itemsize
         self.data_strides = torch.full_like(self.data_ptrs, self.bytes_per_token)

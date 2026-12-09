@@ -97,10 +97,10 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
 
     if cfg.disaggregation_mode == "decode":
         if cfg.disaggregation_decode_enable_radix_cache:
-            if cfg.enable_hisparse:
+            if cfg.enable_hisparse and not cfg.enable_hierarchical_cache:
                 raise ValueError(
                     "--disaggregation-decode-enable-radix-cache is incompatible "
-                    "with --enable-hisparse"
+                    "with --enable-hisparse unless --enable-hierarchical-cache is enabled"
                 )
             if cfg.disaggregation_transfer_backend == "fake":
                 raise ValueError(

@@ -67,6 +67,7 @@ from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     BackupKV,
     CacheAction,
@@ -459,6 +460,14 @@ class UnifiedRadixCache(BasePrefixCache):
     def init_hicache(self, server_args: ServerArgs, params: CacheInitParams) -> None:
         """Initialize HiCache infrastructure."""
         self.host_memory_mode = get_memory().hicache_host_memory_mode
+        if (
+            params.shared_hisparse_hicache_group is not None
+            and self._tree_core_backend != "python"
+        ):
+            raise ValueError(
+                "HiCache + HiSparse host-prefix borrowing currently requires "
+                "SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python"
+            )
         if self.host_memory_mode == "buffer_only":
             supported = {
                 ComponentType.FULL,
@@ -4015,6 +4024,47 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def path_device_indices(self, node: NodeId) -> torch.Tensor:
         return self.tree_core.collect_full_device_indices(node, self.root_node_handle())
+
+    def path_host_indices(
+        self, node: NodeId, *, extra_key: Optional[str] = None
+    ) -> torch.Tensor:
+        if self._tree_core_backend != "python":
+            raise NotImplementedError(
+                "HiSparse host-prefix borrowing requires the Python TreeCore"
+            )
+        return self.tree_core.collect_full_host_indices(
+            node, self.root_node_handle(extra_key)
+        )
+
+    def _hisparse_host_key(self, req: Req) -> RadixKey:
+        token_ids = req.full_untruncated_fill_ids[: req.owned_kv_len()]
+        return RadixKey(
+            token_ids,
+            req.extra_key,
+            is_bigram=self.tree_core.is_eagle,
+            cache_salt=req.cache_salt,
+        ).page_aligned(self.page_size)
+
+    def hisparse_cacheable_len(self, req: Req) -> int:
+        return len(self._hisparse_host_key(req))
+
+    def checkpoint_hisparse_host(
+        self, req: Req, *, host_indices: torch.Tensor
+    ) -> InsertResult:
+        key = self._hisparse_host_key(req)
+        if len(key) == 0:
+            return InsertResult(prefix_len=0, total_len=0)
+        assert len(host_indices) == len(key)
+        hash_values = get_storage_hash_str(key, page_size=self.page_size)
+        assert isinstance(hash_values, list)
+        result = self.tree_core.insert_host(
+            self.root_node_handle(req.extra_key),
+            key,
+            host_indices,
+            hash_values,
+        )
+        self._apply_cache_actions(result.cache_actions)
+        return result
 
     def root_node_handle(self, extra_key: Optional[str] = None) -> NodeId:
         """The root's NodeId -- URC match results carry NodeIds."""

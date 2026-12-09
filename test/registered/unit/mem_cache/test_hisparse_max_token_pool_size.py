@@ -14,6 +14,9 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from sglang.srt.disaggregation.decode import DecodePreallocQueue
+from sglang.srt.managers.scheduler_components.pool_stats_observer import (
+    SchedulerPoolStatsObserver,
+)
 from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import get_context
@@ -201,6 +204,22 @@ class TestCheckIfReqExceedKvCapacity(CustomTestCase):
             finished_reason=None,
         )
         self.assertTrue(queue._check_if_req_exceed_kv_capacity(req))
+
+
+class TestHiSparsePoolStats(CustomTestCase):
+    def test_usage_uses_logical_capacity(self):
+        observer = SimpleNamespace(
+            token_to_kv_pool_allocator=SimpleNamespace(
+                size_full=4096, available_size=lambda: 2048
+            ),
+            tree_cache=SimpleNamespace(evictable_size=lambda: 0),
+            max_total_num_tokens=1024,
+            enable_hisparse=True,
+        )
+        stats = SchedulerPoolStatsObserver._get_token_info(observer)
+        self.assertEqual(stats.full_capacity, 4096)
+        self.assertEqual(stats.full_num_used, 2048)
+        self.assertEqual(stats.full_token_usage, 0.5)
 
 
 if __name__ == "__main__":

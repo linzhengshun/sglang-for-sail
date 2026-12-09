@@ -2438,6 +2438,7 @@ class KVCacheConfigurator:
             pool_kwargs["host_to_device_ratio"] = (
                 parse_hisparse_config().host_to_device_ratio
             )
+            pool_kwargs["use_fp4_indexer"] = use_fp4_indexer
         elif dsa_cp_layer_shard_rank is not None:
             reject_out_of_tree_path(
                 current_platform, subsystem="the CP layer-split DSA KV pool"

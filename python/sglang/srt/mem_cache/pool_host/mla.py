@@ -993,6 +993,31 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             )
         return False
 
+    def load_draft_to_device(
+        self, device_pool, host_indices, device_indices, draft_id: int, *, io_backend: str
+    ) -> None:
+        assert 0 <= draft_id < self._draft_layer_num
+        self.load_to_device_per_layer(
+            device_pool=device_pool,
+            host_indices=host_indices,
+            device_indices=device_indices,
+            layer_id=self._device_layer_num + draft_id,
+            io_backend=io_backend,
+            is_draft=True,
+        )
+
+    def backup_draft_from_device(
+        self, host_indices, device_indices, draft_id: int, *, io_backend: str
+    ) -> None:
+        assert 0 <= draft_id < self._draft_layer_num
+        self._backup_from_device_per_layer(
+            host_indices=host_indices,
+            device_indices=device_indices,
+            layer_id=self._device_layer_num + draft_id,
+            io_backend=io_backend,
+            is_draft=True,
+        )
+
     def backup_from_device_all_layer(
         self, device_pool, host_indices, device_indices, io_backend
     ):

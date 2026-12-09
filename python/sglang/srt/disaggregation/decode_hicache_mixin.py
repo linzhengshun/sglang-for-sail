@@ -108,9 +108,7 @@ class DecodeHiCachePreallocMixin:
             l2_host_hit_length=l2_host_hit_length,
             l3_storage_hit_length=l3_storage_hit_length,
             last_device_node=result.last_device_node,
-            last_host_node=(
-                result.last_host_node if l3_storage_hit_length > 0 else None
-            ),
+            last_host_node=result.last_host_node,
         )
 
     def _start_hicache_prefetch(
@@ -165,7 +163,7 @@ class DecodeHiCachePreallocMixin:
 
     def _hicache_pending_restore_tokens(self) -> int:
         """Total device tokens reserved for pending HiCache L2/L3 load_back."""
-        if not self.scheduler.enable_decode_hicache:
+        if not self.scheduler.enable_decode_hicache or self.scheduler.enable_hisparse:
             return 0
         return sum(
             dr.prefix_match.restore_token_count
@@ -326,6 +324,8 @@ class DecodeHiCacheTransferMixin:
                 dr.hicache_restore_status = HiCacheRestoreResult.READY
 
     def _commit_hicache_local_restore_to_req(self, decode_req: DecodeRequest) -> None:
+        if getattr(self.scheduler, "enable_hisparse", False):
+            return
         prefix_match = decode_req.prefix_match
         if prefix_match is None or not prefix_match.needs_local_restore:
             return

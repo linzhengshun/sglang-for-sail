@@ -454,6 +454,9 @@ def build_kv_cache(
         swa_gates_prefix_match=swa_gates_prefix_match,
         draft_swa_window=draft_swa_window,
         mtp_draft_device_pools=mtp_draft_device_pools,
+        shared_hisparse_hicache_group=(
+            tp_worker.model_runner.shared_hisparse_hicache_group
+        ),
         mtp_draft_mamba_pools=tp_worker.model_runner.mtp_draft_mamba_pools,
         sidecar_draft_device_pools=(
             hicache_draft_plan.device_pools

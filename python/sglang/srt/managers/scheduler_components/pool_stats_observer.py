@@ -235,14 +235,19 @@ class SchedulerPoolStatsObserver:
     def _get_token_info(self) -> PoolStats:
         available_size = self.token_to_kv_pool_allocator.available_size()
         evictable_size = self.tree_cache.evictable_size()
-        num_used = self.max_total_num_tokens - (available_size + evictable_size)
-        token_usage = num_used / self.max_total_num_tokens
+        capacity = self.max_total_num_tokens
+        if self.enable_hisparse:
+            capacity = getattr(
+                self.token_to_kv_pool_allocator, "size_full", capacity
+            )
+        num_used = capacity - (available_size + evictable_size)
+        token_usage = num_used / capacity
         return PoolStats(
             full_num_used=num_used,
             full_token_usage=token_usage,
             full_available_size=available_size,
             full_evictable_size=evictable_size,
-            full_capacity=self.max_total_num_tokens,
+            full_capacity=capacity,
         )
 
     def _get_hisparse_token_info(self, pool_stats: PoolStats) -> PoolStats:

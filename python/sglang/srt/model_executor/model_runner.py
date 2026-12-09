@@ -518,6 +518,7 @@ class ModelRunner:
 
         # For hisparse (must be set before initialize() so CUDA graph capture can see it)
         self.hisparse_coordinator = None
+        self.shared_hisparse_hicache_group = None
 
         # The native overlap path replaces this during load_model(). Keep the
         # no-pending-work invariant for lightweight backends that override the
@@ -1093,8 +1094,10 @@ class ModelRunner:
         # Captured decode bs; exposed via /get_server_info for role-switch queries.
         self.decode_cuda_graph_capture_bs: list[int] = []
 
-    def maybe_init_hisparse_coordinator(self):
+    def maybe_init_hisparse_coordinator(self, host_pool_group=None):
         if not self.enable_hisparse:
+            return
+        if host_pool_group is None and get_memory().enable_hierarchical_cache:
             return
         from sglang.srt.managers.hisparse_coordinator import (
             HiSparseCoordinator,
@@ -1123,6 +1126,7 @@ class ModelRunner:
                 if self.spec_algorithm.is_none()
                 else get_spec().speculative_num_draft_tokens or 0
             ),
+            host_pool_group=host_pool_group,
         )
 
     def post_capture_resize_kv_pool(self, *, draft_runners=()):
