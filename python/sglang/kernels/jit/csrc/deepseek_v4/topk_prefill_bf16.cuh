@@ -63,6 +63,7 @@ struct TopKPrefillBF16Params {
   const int32_t* __restrict__ page_table;
   int32_t* __restrict__ page_indices;
   int32_t* __restrict__ raw_indices;  // optional, may be nullptr
+  const int32_t* __restrict__ row_to_batch;  // optional, may be nullptr; page-table row per score row
   const int64_t score_stride;
   const int64_t page_table_stride;
   uint32_t page_bits;
@@ -1047,7 +1048,9 @@ __global__ __launch_bounds__(prefill_bf16::kBlockSize, 1) void topk_prefill_bf16
   const auto length = row_end > row_start ? static_cast<uint32_t>(row_end - row_start) : 0u;
 
   const auto scores_ptr = params.scores + static_cast<int64_t>(row_id) * params.score_stride + row_start;
-  const auto page_ptr = params.page_table + static_cast<int64_t>(row_id) * params.page_table_stride;
+  const auto page_row = static_cast<int64_t>(
+      params.row_to_batch == nullptr ? row_id : params.row_to_batch[row_id]);
+  const auto page_ptr = params.page_table + page_row * params.page_table_stride;
   auto page_indices_ptr = params.page_indices + static_cast<int64_t>(row_id) * kTopK;
   auto raw_indices_ptr =
       params.raw_indices == nullptr ? nullptr : params.raw_indices + static_cast<int64_t>(row_id) * kTopK;
@@ -1133,7 +1136,9 @@ __global__ __launch_bounds__(prefill_bf16::kBlockSize, 1) void topk_prefill_bf16
   const auto length = row_end > row_start ? static_cast<uint32_t>(row_end - row_start) : 0u;
 
   const auto scores_raw = params.scores + static_cast<int64_t>(row_id) * params.score_stride + row_start;
-  const auto page_ptr = params.page_table + static_cast<int64_t>(row_id) * params.page_table_stride;
+  const auto page_row = static_cast<int64_t>(
+      params.row_to_batch == nullptr ? row_id : params.row_to_batch[row_id]);
+  const auto page_ptr = params.page_table + page_row * params.page_table_stride;
   auto page_indices_ptr = params.page_indices + static_cast<int64_t>(row_id) * kTopK;
   auto raw_indices_ptr =
       params.raw_indices == nullptr ? nullptr : params.raw_indices + static_cast<int64_t>(row_id) * kTopK;
@@ -1175,21 +1180,30 @@ struct TopKPrefillBF16Kernel {
       const tvm::ffi::TensorView scores,        // [batch, max_len] bf16
       const tvm::ffi::TensorView row_starts,    // [batch] int32
       const tvm::ffi::TensorView row_ends,      // [batch] int32
-      const tvm::ffi::TensorView page_table,    // [batch, num_pages] int32
+      const tvm::ffi::TensorView page_table,    // [batch|num_req, num_pages] int32
       const tvm::ffi::TensorView page_indices,  // [batch, kTopK] int32
       const uint32_t page_size,
-      const tvm::ffi::Optional<tvm::ffi::TensorView> raw_indices) {
+      const tvm::ffi::Optional<tvm::ffi::TensorView> raw_indices,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> row_to_batch) {
     using namespace host;
     auto B = SymbolicSize{"batch_size"};
     auto S = SymbolicSize{"score_stride"};
     auto P = SymbolicSize{"page_table_stride"};
+    auto PT = SymbolicSize{"page_table_rows"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLCUDA>();
 
     TensorMatcher({B, -1}).with_strides({S, 1}).with_dtype<bf16_t>().with_device(device_).verify(scores);
     TensorMatcher({B}).with_dtype<int32_t>().with_device(device_).verify(row_starts);
     TensorMatcher({B}).with_dtype<int32_t>().with_device(device_).verify(row_ends);
-    TensorMatcher({B, -1}).with_strides({P, 1}).with_dtype<int32_t>().with_device(device_).verify(page_table);
+    if (row_to_batch.has_value()) {
+      // Compact per-request table; the kernel picks the row via row_to_batch,
+      // which avoids materializing a per-query [batch, num_pages] expansion.
+      TensorMatcher({PT, -1}).with_strides({P, 1}).with_dtype<int32_t>().with_device(device_).verify(page_table);
+      TensorMatcher({B}).with_dtype<int32_t>().with_device(device_).verify(row_to_batch.value());
+    } else {
+      TensorMatcher({B, -1}).with_strides({P, 1}).with_dtype<int32_t>().with_device(device_).verify(page_table);
+    }
     TensorMatcher({B, prefill_bf16::kTopK}).with_dtype<int32_t>().with_device(device_).verify(page_indices);
 
     int32_t* raw_indices_ptr = nullptr;
@@ -1208,6 +1222,9 @@ struct TopKPrefillBF16Kernel {
         .page_table = static_cast<int32_t*>(page_table.data_ptr()),
         .page_indices = static_cast<int32_t*>(page_indices.data_ptr()),
         .raw_indices = raw_indices_ptr,
+        .row_to_batch = row_to_batch.has_value()
+                            ? static_cast<const int32_t*>(row_to_batch.value().data_ptr())
+                            : nullptr,
         .score_stride = S.unwrap(),
         .page_table_stride = P.unwrap(),
         .page_bits = page_bits,

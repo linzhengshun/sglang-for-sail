@@ -113,11 +113,18 @@ class DSATopKBackend(Enum):
         cu_seqlens_q_topk: torch.Tensor,
         topk: int,
         ks: Optional[torch.Tensor],
+        row_to_batch: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """PAGED topk via dsv4's bf16 per-row prefill kernel.
 
         Expands NSA per-request page table to dsv4's per-query layout and
         performs topk-select plus page-table gather in a single kernel.
+
+        ``row_to_batch`` (optional ``(num_q,)`` int32) lets the caller pass the
+        compact per-request ``page_table_size_1`` directly: the kernel then maps
+        each score row to its page-table row in-kernel, skipping both the
+        caller-side ``page_table_1[batch_idx_list]`` gather and the
+        searchsorted + index_select per-query expansion here.
 
         NOTE(perf): expanding to per-query [B, P] costs B*P*4 bytes extra.
         Gated behind SGLANG_DSA_USE_DSV4_BF16_TOPK (default on).
@@ -138,16 +145,25 @@ class DSATopKBackend(Enum):
         )
         row_ends = row_starts + seq_lens_topk.to(torch.int32)
 
-        # Expand the per-request page table to per-query rows. Each query block bid
-        # belongs to request r where cu_seqlens_q_topk[r] <= bid < cu_seqlens_q_topk[r+1],
-        # mirroring topk_transform_prefill_kernel's cu_seqlens_q scan.
-        q_ids = torch.arange(num_q, device=device)
-        req_idx = torch.searchsorted(
-            cu_seqlens_q_topk[1:].contiguous(), q_ids, right=True
-        )
-        page_table_per_query = page_table_size_1.index_select(
-            0, req_idx.to(torch.long)
-        ).contiguous()
+        if row_to_batch is not None:
+            assert row_to_batch.shape[0] == num_q
+            assert row_to_batch.shape[0] == 0 or int(row_to_batch.max()) < page_table_size_1.shape[0]
+            row_to_batch = (
+                row_to_batch.to(torch.int32) if row_to_batch.dtype != torch.int32 else row_to_batch
+            ).contiguous()
+            page_table_per_query = page_table_size_1
+        else:
+            # Expand the per-request page table to per-query rows. Each query block bid
+            # belongs to request r where cu_seqlens_q_topk[r] <= bid < cu_seqlens_q_topk[r+1],
+            # mirroring topk_transform_prefill_kernel's cu_seqlens_q scan.
+            q_ids = torch.arange(num_q, device=device)
+            req_idx = torch.searchsorted(
+                cu_seqlens_q_topk[1:].contiguous(), q_ids, right=True
+            )
+            page_table_per_query = page_table_size_1.index_select(
+                0, req_idx.to(torch.long)
+            ).contiguous()
+            row_to_batch = None
 
         # Use new_full(-1) so unfilled slots are safe when logits has fewer positions than topk.
         page_indices = logits.new_full((num_q, topk), -1, dtype=torch.int32)
@@ -161,6 +177,7 @@ class DSATopKBackend(Enum):
             page_indices,
             1,
             None,
+            row_to_batch,
         )
         return page_indices
 
@@ -282,11 +299,19 @@ class DSATopKBackend(Enum):
             )
 
             if topk_transform_method == TopkTransformMethod.PAGED:
-                page_table_size_1 = (
-                    attn_metadata.page_table_1[batch_idx_list]
-                    if batch_idx_list is not None
-                    else attn_metadata.page_table_1
-                )
+                # Materialize the [batch_idx_list]-expanded page table lazily:
+                # the row_to_batch fast paths below consume the compact
+                # per-request table and never read this expansion, so computing
+                # it unconditionally here would keep paying the caller-side
+                # gather (B*P*4 bytes) for nothing. Each branch below reads the
+                # expansion at most once before returning.
+                def _page_table_size_1():
+                    return (
+                        attn_metadata.page_table_1[batch_idx_list]
+                        if batch_idx_list is not None
+                        else attn_metadata.page_table_1
+                    )
+
                 # Route PAGED path through dsv4's bf16 topk kernel when gate is on
                 # and logits are bf16; falls back to fast_topk_transform_fused otherwise.
                 if (
@@ -305,10 +330,35 @@ class DSATopKBackend(Enum):
                         return _topk_transform_v2_paged_bf16(
                             logits, lengths, topk, attn_metadata
                         )
+                    # Prefer the in-kernel row mapping over materializing the
+                    # per-query [num_q, num_pages] page-table expansion (twice:
+                    # page_table_1[batch_idx_list] here plus the index_select
+                    # inside the dsv4 helper): pass the compact per-request
+                    # table plus a row -> request map instead.
+                    row_to_batch = None
+                    if isinstance(batch_idx_list, torch.Tensor):
+                        row_to_batch = batch_idx_list
+                    else:
+                        token_to_batch = getattr(attn_metadata, "token_to_batch_idx", None)
+                        if (
+                            token_to_batch is not None
+                            and token_to_batch.shape[0] >= logits.shape[0]
+                        ):
+                            row_to_batch = token_to_batch[: logits.shape[0]]
+                    if row_to_batch is not None:
+                        return self._topk_transform_dsv4_bf16(
+                            logits=logits,
+                            seq_lens_topk=lengths,
+                            page_table_size_1=attn_metadata.page_table_1,
+                            cu_seqlens_q_topk=cu_seqlens_q_topk,
+                            topk=topk,
+                            ks=row_starts,
+                            row_to_batch=row_to_batch,
+                        )
                     return self._topk_transform_dsv4_bf16(
                         logits=logits,
                         seq_lens_topk=lengths,
-                        page_table_size_1=page_table_size_1,
+                        page_table_size_1=_page_table_size_1(),
                         cu_seqlens_q_topk=cu_seqlens_q_topk,
                         topk=topk,
                         ks=row_starts,
@@ -316,7 +366,7 @@ class DSATopKBackend(Enum):
                 return fast_topk_transform_fused(
                     score=logits,
                     lengths=lengths,
-                    page_table_size_1=page_table_size_1,
+                    page_table_size_1=_page_table_size_1(),
                     cu_seqlens_q=cu_seqlens_q_topk,
                     topk=topk,
                     row_starts=row_starts,

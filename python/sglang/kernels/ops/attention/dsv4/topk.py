@@ -578,10 +578,16 @@ def top_k_per_row_prefill_bf16(
     out_page_indices: torch.Tensor,
     page_size: int,
     out_raw_indices: Optional[torch.Tensor] = None,
+    row_to_batch: Optional[torch.Tensor] = None,
 ) -> None:
     """Top-K per row for prefill with bf16 scores input.
 
     Uses streaming cp.async pipeline for long sequences (>16K).
+
+    ``row_to_batch`` (optional ``(rows,)`` int32) names the ``page_tables`` row
+    of the request each score row belongs to; omitting it indexes the table by
+    the score row. Passing a compact per-request table plus ``row_to_batch``
+    avoids materializing the per-query ``[rows, num_pages]`` expansion.
     """
     module = _jit_topk_prefill_bf16_module(out_page_indices.shape[1])
     module.top_k_per_row_prefill_bf16(
@@ -592,4 +598,5 @@ def top_k_per_row_prefill_bf16(
         out_page_indices,
         page_size,
         out_raw_indices,
+        row_to_batch,
     )
