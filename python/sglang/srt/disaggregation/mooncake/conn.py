@@ -1545,12 +1545,23 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # The remote target prefix is host-backed, even across PP stages;
                 # only the draft suffix uses logical device page IDs.
                 num_draft_entries = self.kv_args.num_draft_entries
-                if not 0 < num_draft_entries < len(dst_kv_ptrs):
+                if num_draft_entries > 0:
+                    if num_draft_entries >= len(dst_kv_ptrs):
+                        raise ValueError(
+                            "HiSparse spec PD transfer requires an appended "
+                            "device-only draft KV buffer"
+                        )
+                    host_backed_kv_count = len(dst_kv_ptrs) - num_draft_entries
+                elif getattr(self.kv_args, "transfers_draft_cache", True):
                     raise ValueError(
                         "HiSparse spec PD transfer requires an appended device-only "
                         "draft KV buffer"
                     )
-                host_backed_kv_count = len(dst_kv_ptrs) - num_draft_entries
+                else:
+                    # A layer-sharded prefill rank (or NPU non-last PP rank) that
+                    # does not own the draft stripe sends only host-backed layers;
+                    # the draft suffix is transferred by the owning rank.
+                    host_backed_kv_count = len(dst_kv_ptrs)
             dst_device_kv_ptrs = set(dst_kv_ptrs[host_backed_kv_count:])
         return self._send_kvcache_generic(
             mooncake_session_id=mooncake_session_id,

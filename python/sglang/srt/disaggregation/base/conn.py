@@ -123,6 +123,10 @@ class KVArgs:
     # Only used of npu, for decode total kv layers
     draft_kv_layers: int
     num_draft_entries: int = 0
+    # Prefill side: whether this rank sends the appended draft entries. False
+    # for layer-sharded ranks that do not own the draft stripe and for NPU
+    # non-last PP ranks; their transfers are entirely host-backed.
+    transfers_draft_cache: bool = True
 
 
 class KVPoll:
