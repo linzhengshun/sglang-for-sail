@@ -3560,8 +3560,8 @@ class DeepseekSparseAttnBackend(
             kv_cache_dim=self.kv_cache_dim,
             packed_fp8=self.dsa_kv_cache_store_fp8,
         )
-        if get_parallel().dcp_enabled or self.hisparse_coordinator is not None:
-            raise ValueError("PPU flashmla_sparse_q8 does not support DCP or HiSparse.")
+        if get_parallel().dcp_enabled:
+            raise ValueError("PPU flashmla_sparse_q8 does not support DCP.")
         if self._kv_shard_pool is not None:
             raise ValueError("PPU flashmla_sparse_q8 requires the full KV pool.")
         if self.dsa_index_topk != _PPU_Q8_INDEX_TOPK or self.dsa_index_kpool < 1:
