@@ -13,14 +13,17 @@ def _pack_ragged_scores(
     lengths,
     row_starts,
     packed,
-    SCORE_ROW_STRIDE: tl.constexpr,
-    SCORE_COL_STRIDE: tl.constexpr,
-    PACKED_ROW_STRIDE: tl.constexpr,
+    SCORE_ROW_STRIDE,
+    SCORE_COL_STRIDE,
+    PACKED_ROW_STRIDE,
     HAS_STARTS: tl.constexpr,
     TOPK: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    # int64: row * row_stride overflows int32 once rows * width passes 2^31
+    # (e.g. 4096 draft-extend rows x 786k context), which corrupted addresses
+    # in the pack gather.
+    row = tl.program_id(0).to(tl.int64)
     length = tl.load(lengths + row)
     # Indices-only DeepSelect does not read scores for rows shorter than topk.
     if length > TOPK:

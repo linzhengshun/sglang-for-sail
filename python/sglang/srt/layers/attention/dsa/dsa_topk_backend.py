@@ -197,6 +197,27 @@ class DSATopKBackend(Enum):
         packed_extend_topk: bool = False,
     ) -> torch.Tensor:
         if not envs.SGLANG_DSA_FUSE_TOPK.get() or force_unfused_topk:
+            _ds_gate = getattr(
+                envs, "SGLANG_PPU_DSA_USE_DEEPSELECT_DECODE", None
+            )
+            if (
+                _ds_gate is not None
+                and _ds_gate.get()
+                and _deepselect_available()
+                and is_sail()
+                and logits.dtype == torch.bfloat16
+                and logits.dim() == 2
+                and logits.stride(1) == 1
+                and (logits.shape[0] <= 1 or logits.stride(0) % 8 == 0)
+                and logits.data_ptr() % 16 == 0
+                and lengths.dim() == 1
+                and lengths.shape[0] == logits.shape[0]
+            ):
+                ds_out = _topk_transform_deep_select_seed(
+                    logits, lengths, topk, row_starts
+                )
+                if ds_out is not None:
+                    return ds_out
             return self.topk_func(logits, lengths, topk, row_starts=row_starts)
 
         # Decode-shaped PAGED top-k for the SGL backend (plain decode AND spec
@@ -671,6 +692,38 @@ def _topk_transform_deep_select_decode(
     pages = pt.gather(1, safe >> bits).to(torch.int64)
     phys = (pages << bits | (safe & (page_size - 1))).to(torch.int32)
     return torch.where(indices >= 0, phys, torch.full_like(phys, -1))
+
+
+def _topk_transform_deep_select_seed(
+    logits: torch.Tensor,
+    lengths: torch.Tensor,
+    topk: int,
+    row_starts: Optional[torch.Tensor],
+) -> Optional[torch.Tensor]:
+    """DeepSelect for the PD IndexShare draft-extend seed top-k (PPU wheel).
+
+    The seed path runs with force_unfused_topk (fused top-k is disabled for
+    PD prefill draft extend), which on PPU paid a bf16->fp32 cast plus the
+    unfused FastTopK kernel (~190ms per 32k chunk). DeepSelect selects bf16
+    natively and its ragged wrapper with row_starts returns the same contract
+    as fast_topk: row-local positions, -1 padded.
+    """
+    try:
+        from sglang.kernels.ops.attention.dsa.deep_select import topk_transform_ragged
+    except ImportError:
+        return None
+
+    num_rows = logits.shape[0]
+    if num_rows == 0:
+        return logits.new_empty((0, topk), dtype=torch.int32)
+    zero = torch.zeros(num_rows, dtype=torch.int32, device=logits.device)
+    return topk_transform_ragged(
+        logits,
+        lengths,
+        topk,
+        zero,
+        row_starts,
+    )
 
 
 def _topk_transform_v2_paged_bf16(
