@@ -4,6 +4,8 @@ import logging
 from enum import Enum, IntEnum, auto
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
+import functools
+
 import torch
 
 from sglang.srt.environ import envs
@@ -24,6 +26,16 @@ class TopkTransformMethod(IntEnum):
     PAGED = auto()
     # Transform topk indices to indices to ragged kv (non-paged)
     RAGGED = auto()
+
+
+@functools.cache
+def _deep_select_wheel_available() -> bool:
+    """Whether the precompiled PPU DeepSelect wheel can rank bf16 scores."""
+    try:
+        from sglang.kernels.ops.attention.deep_select import _wheel_available
+    except ImportError:
+        return False
+    return _wheel_available()
 
 
 def _sail_topk_fp32(logits: torch.Tensor) -> torch.Tensor:
@@ -73,6 +85,28 @@ class DSATopKBackend(Enum):
         topk: int,
         row_starts: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if (
+            is_sail()
+            and score.dtype == torch.bfloat16
+            and self.is_sgl_kernel()
+            and row_starts is None
+            and _deep_select_wheel_available()
+        ):
+            # Decode-shaped rows: DeepSelect ranks bf16 directly and returns the
+            # same raw int32 indices with -1 padding as fast_topk_v2, so the
+            # _sail_topk_fp32 staging copy (fixed max shape inside the captured
+            # decode graphs) is skipped entirely.
+            from sglang.kernels.ops.attention.deep_select import (
+                topk as deep_select_topk,
+            )
+
+            return deep_select_topk(
+                score,
+                topk,
+                end=lengths,
+                indices_type=torch.int32,
+                idx_oob_fill_value=-1,
+            )[1]
         if is_sail() and score.dtype == torch.bfloat16 and self.is_sgl_kernel():
             score = _sail_topk_fp32(score)
         if self.is_sgl_kernel():
