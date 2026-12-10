@@ -2359,6 +2359,9 @@ class Envs:
     # compact page-table mapping). Falls back to the dsv4 prefill kernel when
     # the wheel is not installed or this is disabled.
     SGLANG_PPU_DSA_USE_DEEPSELECT_EXTEND = EnvBool(True)
+    # DeepSelect (PPU wheel) for the decode / target-verify PAGED top-k shape;
+    # falls back to the v2 paged kernel when the wheel is not installed.
+    SGLANG_PPU_DSA_USE_DEEPSELECT_DECODE = EnvBool(True)
     # Use native BF16 paged top-k directly over compact real_page_table on PPU
     # when query rows match page-table rows 1:1 (decode / spec verify / draft extend).
     SGLANG_PPU_DSA_PAGED_TOPK_BF16 = EnvBool(False)

@@ -320,6 +320,25 @@ class DSATopKBackend(Enum):
                     and envs.SGLANG_DSA_USE_DSV4_BF16_TOPK.get()
                     and logits.dtype == torch.bfloat16
                 ):
+                    # DeepSelect (PPU wheel) for the decode / target-verify
+                    # shape: this exit also runs during decode CUDA graph
+                    # capture, and the wheel is graph-safe, so the captured
+                    # graphs bake in the wheel kernel.
+                    if (
+                        envs.SGLANG_PPU_DSA_USE_DEEPSELECT_DECODE.get()
+                        and _deepselect_available()
+                        and row_starts is None
+                        and batch_idx_list is None
+                        and logits.dim() == 2
+                        and logits.stride(1) == 1
+                        and (logits.shape[0] <= 1 or logits.stride(0) % 8 == 0)
+                        and logits.data_ptr() % 16 == 0
+                    ):
+                        ds_out = _topk_transform_deep_select_decode(
+                            logits, lengths, topk, attn_metadata
+                        )
+                        if ds_out is not None:
+                            return ds_out
                     if _can_use_ppu_bf16_paged_topk(
                         logits,
                         lengths,
@@ -603,6 +622,54 @@ def _topk_transform_deep_select_extend(
     safe = indices.clamp(min=0).to(torch.long)
     batch_rows = row_to_batch.to(torch.long).unsqueeze(1).expand(-1, topk)
     phys = attn_metadata.page_table_1[batch_rows, safe].to(torch.int32)
+    return torch.where(indices >= 0, phys, torch.full_like(phys, -1))
+
+
+def _topk_transform_deep_select_decode(
+    logits: torch.Tensor,
+    lengths: torch.Tensor,
+    topk: int,
+    attn_metadata,
+) -> Optional[torch.Tensor]:
+    """DeepSelect top-k for the decode / target-verify PAGED shape (PPU wheel).
+
+    Rows match ``real_page_table`` rows one-to-one here and windows start at
+    column 0, so selection reuses the ragged DeepSelect wrapper with zero
+    offsets and the page transform is a [rows, topk] gather plus shift-or
+    against the compact per-row table. The wheel is CUDA-graph safe, so this
+    also bakes into the decode graphs at capture time. Measured 3x faster
+    than the v2 paged bf16 kernel at long-context verify shapes.
+
+    Returns None on shapes the wheel cannot cover (degenerate warmup page
+    tables); the caller then keeps the v2 paged kernel.
+    """
+    from sglang.kernels.ops.attention.dsa.deep_select import topk_transform_ragged
+
+    num_rows = logits.shape[0]
+    if num_rows == 0:
+        return logits.new_empty((0, topk), dtype=torch.int32)
+    pt = attn_metadata.real_page_table
+    page_size = attn_metadata.page_size
+    if (
+        not isinstance(page_size, int)
+        or page_size <= 0
+        or (page_size & (page_size - 1)) != 0
+        or pt.shape[0] != num_rows
+        or pt.shape[1] < 1
+    ):
+        return None
+    zero_offsets = torch.zeros(num_rows, dtype=torch.int32, device=logits.device)
+    indices = topk_transform_ragged(
+        logits,
+        lengths,
+        topk,
+        zero_offsets,
+        None,
+    )
+    bits = page_size.bit_length() - 1
+    safe = indices.clamp(min=0).to(torch.long)
+    pages = pt.gather(1, safe >> bits).to(torch.int64)
+    phys = (pages << bits | (safe & (page_size - 1))).to(torch.int32)
     return torch.where(indices >= 0, phys, torch.full_like(phys, -1))
 
 
