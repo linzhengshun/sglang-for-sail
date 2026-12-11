@@ -224,18 +224,25 @@ def _validate_ppu_ultra_ep(
         not in (
             ("null", 4, 4, 4),
             ("null", 8, 8, 8),
+            ("null", 16, 16, 16),
             ("prefill", 4, 4, 4),
             ("prefill", 8, 8, 8),
+            ("prefill", 16, 16, 16),
         )
-        or cfg.nnodes != 1
+        or (
+            cfg.nnodes != 1
+            and (cfg.disaggregation_mode, cfg.tp_size) not in (("null", 16), ("prefill", 16))
+        )
         or cfg.pp_size != 1
         or not cfg.enable_prefill_cp
         or cfg.cp_strategy != "interleave"
     ):
         raise ValueError(
-            "UltraEP MegaMoE requires single-node interleave CP: "
-            "standalone TP4/CP4/EP4 or TP8/CP8/EP8, or TP4/CP4/EP4 or "
-            "TP8/CP8/EP8 PD prefill."
+            "UltraEP MegaMoE requires interleave CP with at most one "
+            "node per TP/EP/CP group: standalone TP4/CP4/EP4 or "
+            "TP8/CP8/EP8, or TP4/CP4/EP4 or TP8/CP8/EP8 PD prefill. "
+            "Standalone and PD-prefill TP16/CP16/EP16 across two nodes "
+            "(nnodes=2) are also admitted."
         )
     if not cfg.disable_overlap_schedule:
         raise ValueError("UltraEP MegaMoE requires --disable-overlap-schedule.")
