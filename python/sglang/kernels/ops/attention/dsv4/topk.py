@@ -91,6 +91,20 @@ def _jit_topk_v2_module(deterministic: bool = False, bf16_scores: bool = False):
 
 
 @cache_once
+def _jit_topk_v2_bf16_module():
+    return load_jit(
+        make_name("topk_v2_bf16"),
+        cuda_files=["deepseek_v4/topk_v2_bf16.cuh"],
+        cuda_wrappers=[("transform_paged", "BF16PagedTopKKernel::transform_paged")],
+    )
+
+
+def _topk_v2_module(stable_ties: bool):
+    # one cache entry per variant, whichever way callers spell the default
+    return (
+        _jit_topk_v2_module(stable_ties=True) if stable_ties else _jit_topk_v2_module()
+    )
+@cache_once
 def _jit_topk_bf16_small_module():
     args = make_cpp_args(is_arch_support_pdl())
     return load_jit(
@@ -386,6 +400,26 @@ def topk_transform_paged_candidates_v2(
     )
 
 
+def topk_transform_paged_v2_bf16(
+    scores: torch.Tensor,
+    seq_lens: torch.Tensor,
+    page_tables: Optional[torch.Tensor],
+    out_page_indices: torch.Tensor,
+    page_size: int,
+) -> None:
+    """Select exact BF16 top-k and map indices through a compact page table.
+
+    ``page_tables=None`` emits logical token positions without page-table
+    translation. Score rows must have unit column stride, 16-byte aligned base
+    pointer, and 8-element aligned row stride (when ``batch_size > 1``). Each
+    length must be non-negative and within the score width, with enough pages
+    in ``page_tables`` to cover that length.
+    """
+    _jit_topk_v2_bf16_module().transform_paged(
+        scores, seq_lens, page_tables, out_page_indices, page_size
+    )
+
+
 def topk_transform_paged_v2(
     scores: torch.Tensor,
     seq_lens: torch.Tensor,
@@ -621,10 +655,16 @@ def top_k_per_row_prefill_bf16(
     out_page_indices: torch.Tensor,
     page_size: int,
     out_raw_indices: Optional[torch.Tensor] = None,
+    row_to_batch: Optional[torch.Tensor] = None,
 ) -> None:
     """Top-K per row for prefill with bf16 scores input.
 
     Uses streaming cp.async pipeline for long sequences (>16K).
+
+    ``row_to_batch`` (optional ``(rows,)`` int32) names the ``page_tables`` row
+    of the request each score row belongs to; omitting it indexes the table by
+    the score row. Passing a compact per-request table plus ``row_to_batch``
+    avoids materializing the per-query ``[rows, num_pages]`` expansion.
     """
     module = _jit_topk_prefill_bf16_module(out_page_indices.shape[1])
     module.top_k_per_row_prefill_bf16(
@@ -635,6 +675,7 @@ def top_k_per_row_prefill_bf16(
         out_page_indices,
         page_size,
         out_raw_indices,
+        row_to_batch,
     )
 
 

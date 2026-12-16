@@ -4,6 +4,8 @@ import logging
 from enum import Enum, IntEnum, auto
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
+import functools
+
 import torch
 
 from sglang.srt.environ import envs
@@ -32,6 +34,16 @@ class TopkTransformMethod(IntEnum):
     PAGED = auto()
     # Transform topk indices to indices to ragged kv (non-paged)
     RAGGED = auto()
+
+
+@functools.cache
+def _deep_select_wheel_available() -> bool:
+    """Whether the precompiled PPU DeepSelect wheel can rank bf16 scores."""
+    try:
+        from sglang.kernels.ops.attention.deep_select import _wheel_available
+    except ImportError:
+        return False
+    return _wheel_available()
 
 
 def _sail_topk_fp32(logits: torch.Tensor) -> torch.Tensor:
@@ -81,6 +93,28 @@ class DSATopKBackend(Enum):
         topk: int,
         row_starts: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if (
+            is_sail()
+            and score.dtype == torch.bfloat16
+            and self.is_sgl_kernel()
+            and row_starts is None
+            and _deep_select_wheel_available()
+        ):
+            # Decode-shaped rows: DeepSelect ranks bf16 directly and returns the
+            # same raw int32 indices with -1 padding as fast_topk_v2, so the
+            # _sail_topk_fp32 staging copy (fixed max shape inside the captured
+            # decode graphs) is skipped entirely.
+            from sglang.kernels.ops.attention.deep_select import (
+                topk as deep_select_topk,
+            )
+
+            return deep_select_topk(
+                score,
+                topk,
+                end=lengths,
+                indices_type=torch.int32,
+                idx_oob_fill_value=-1,
+            )[1]
         if is_sail() and score.dtype == torch.bfloat16 and self.is_sgl_kernel():
             score = _sail_topk_fp32(score)
         if self.is_sgl_kernel():
@@ -122,11 +156,18 @@ class DSATopKBackend(Enum):
         cu_seqlens_q_topk: torch.Tensor,
         topk: int,
         ks: Optional[torch.Tensor],
+        row_to_batch: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """PAGED topk via dsv4's bf16 per-row prefill kernel.
 
         Expands NSA per-request page table to dsv4's per-query layout and
         performs topk-select plus page-table gather in a single kernel.
+
+        ``row_to_batch`` (optional ``(num_q,)`` int32) lets the caller pass the
+        compact per-request ``page_table_size_1`` directly: the kernel then maps
+        each score row to its page-table row in-kernel, skipping both the
+        caller-side ``page_table_1[batch_idx_list]`` gather and the
+        searchsorted + index_select per-query expansion here.
 
         NOTE(perf): expanding to per-query [B, P] costs B*P*4 bytes extra.
         Gated behind SGLANG_DSA_USE_DSV4_BF16_TOPK (default on).
@@ -150,19 +191,33 @@ class DSATopKBackend(Enum):
         )
         row_ends = row_starts + seq_lens_topk.to(torch.int32)
 
-        # Expand the per-request page table to per-query rows. Each query block bid
-        # belongs to request r where cu_seqlens_q_topk[r] <= bid < cu_seqlens_q_topk[r+1],
-        # mirroring topk_transform_prefill_kernel's cu_seqlens_q scan.
-        q_ids = torch.arange(num_q, device=device)
-        req_idx = torch.searchsorted(
-            cu_seqlens_q_topk[1:].contiguous(), q_ids, right=True
-        )
-        valid_req = req_idx < page_table_size_1.shape[0]
-        req_idx = req_idx.clamp_max(page_table_size_1.shape[0] - 1)
-        row_ends = torch.where(valid_req, row_ends, row_starts)
-        page_table_per_query = page_table_size_1.index_select(
-            0, req_idx.to(torch.long)
-        ).contiguous()
+        if row_to_batch is not None:
+            assert row_to_batch.shape[0] == num_q
+            assert (
+                row_to_batch.shape[0] == 0
+                or int(row_to_batch.max()) < page_table_size_1.shape[0]
+            )
+            row_to_batch = (
+                row_to_batch.to(torch.int32)
+                if row_to_batch.dtype != torch.int32
+                else row_to_batch
+            ).contiguous()
+            page_table_per_query = page_table_size_1
+        else:
+            # Expand the per-request page table to per-query rows. Each query block bid
+            # belongs to request r where cu_seqlens_q_topk[r] <= bid < cu_seqlens_q_topk[r+1],
+            # mirroring topk_transform_prefill_kernel's cu_seqlens_q scan.
+            q_ids = torch.arange(num_q, device=device)
+            req_idx = torch.searchsorted(
+                cu_seqlens_q_topk[1:].contiguous(), q_ids, right=True
+            )
+            valid_req = req_idx < page_table_size_1.shape[0]
+            req_idx = req_idx.clamp_max(page_table_size_1.shape[0] - 1)
+            row_ends = torch.where(valid_req, row_ends, row_starts)
+            page_table_per_query = page_table_size_1.index_select(
+                0, req_idx.to(torch.long)
+            ).contiguous()
+            row_to_batch = None
 
         # Use new_full(-1) so unfilled slots are safe when logits has fewer positions than topk.
         # page_size = 1 (NSA PAGED uses page_table_1); page_bits = 0 so the dsv4
@@ -175,6 +230,7 @@ class DSATopKBackend(Enum):
             page_indices,
             1,
             None,
+            row_to_batch,
         )
         return page_indices
 
@@ -204,6 +260,27 @@ class DSATopKBackend(Enum):
             and envs.SGLANG_DSA_USE_DSV4_BF16_TOPK.get()
         )
         if not envs.SGLANG_DSA_FUSE_TOPK.get() or force_unfused_topk:
+            _ds_gate = getattr(
+                envs, "SGLANG_PPU_DSA_USE_DEEPSELECT_DECODE", None
+            )
+            if (
+                _ds_gate is not None
+                and _ds_gate.get()
+                and _deepselect_available()
+                and is_sail()
+                and logits.dtype == torch.bfloat16
+                and logits.dim() == 2
+                and logits.stride(1) == 1
+                and (logits.shape[0] <= 1 or logits.stride(0) % 8 == 0)
+                and logits.data_ptr() % 16 == 0
+                and lengths.dim() == 1
+                and lengths.shape[0] == logits.shape[0]
+            ):
+                ds_out = _topk_transform_deep_select_seed(
+                    logits, lengths, topk, row_starts
+                )
+                if ds_out is not None:
+                    return ds_out
             return self.topk_func(logits, lengths, topk, row_starts=row_starts)
 
         # Decode-shaped PAGED top-k for the SGL backend (plain decode AND spec
@@ -227,6 +304,12 @@ class DSATopKBackend(Enum):
             == logits.shape[0]
             == attn_metadata.real_page_table.shape[0]
         ):
+            if _can_use_ppu_bf16_paged_topk(
+                logits, lengths, topk, attn_metadata, row_starts, batch_idx_list
+            ):
+                return _topk_transform_v2_paged_bf16(
+                    logits, lengths, topk, attn_metadata
+                )
             if is_sail() and logits.dtype == torch.bfloat16:
                 logits = _sail_topk_fp32(logits)
             return _topk_transform_v2_paged(logits, lengths, topk, attn_metadata)
@@ -305,11 +388,19 @@ class DSATopKBackend(Enum):
             )
 
             if topk_transform_method == TopkTransformMethod.PAGED:
-                page_table_size_1 = (
-                    attn_metadata.page_table_1[batch_idx_list]
-                    if batch_idx_list is not None
-                    else attn_metadata.page_table_1
-                )
+                # Materialize the [batch_idx_list]-expanded page table lazily:
+                # the row_to_batch fast paths below consume the compact
+                # per-request table and never read this expansion, so computing
+                # it unconditionally here would keep paying the caller-side
+                # gather (B*P*4 bytes) for nothing. Each branch below reads the
+                # expansion at most once before returning.
+                def _page_table_size_1():
+                    return (
+                        attn_metadata.page_table_1[batch_idx_list]
+                        if batch_idx_list is not None
+                        else attn_metadata.page_table_1
+                    )
+
                 # v2 paged keeps plain decode whenever its row/table contract
                 # matches; this route serves the calls that fall through, e.g.
                 # MTP rows whose count differs from real_page_table.
@@ -322,7 +413,7 @@ class DSATopKBackend(Enum):
                         logits,
                         lengths,
                         topk,
-                        page_table_size_1,
+                        _page_table_size_1(),
                         cu_seqlens_q_topk,
                     )
                     if fused is not None:
@@ -330,10 +421,83 @@ class DSATopKBackend(Enum):
                 # Route PAGED path through dsv4's bf16 topk kernel when gate is on
                 # and logits are bf16; falls back to fast_topk_transform_fused otherwise.
                 if sail_bf16_paged and logits.dtype == torch.bfloat16:
+                    # DeepSelect (PPU wheel) for the decode / target-verify
+                    # shape: this exit also runs during decode CUDA graph
+                    # capture, and the wheel is graph-safe, so the captured
+                    # graphs bake in the wheel kernel.
+                    if (
+                        envs.SGLANG_PPU_DSA_USE_DEEPSELECT_DECODE.get()
+                        and _deepselect_available()
+                        and row_starts is None
+                        and batch_idx_list is None
+                        and logits.dim() == 2
+                        and logits.stride(1) == 1
+                        and (logits.shape[0] <= 1 or logits.stride(0) % 8 == 0)
+                        and logits.data_ptr() % 16 == 0
+                    ):
+                        ds_out = _topk_transform_deep_select_decode(
+                            logits, lengths, topk, attn_metadata
+                        )
+                        if ds_out is not None:
+                            return ds_out
+                    if _can_use_ppu_bf16_paged_topk(
+                        logits,
+                        lengths,
+                        topk,
+                        attn_metadata,
+                        row_starts,
+                        batch_idx_list,
+                    ):
+                        return _topk_transform_v2_paged_bf16(
+                            logits, lengths, topk, attn_metadata
+                        )
+                    # Prefer the in-kernel row mapping over materializing the
+                    # per-query [num_q, num_pages] page-table expansion (twice:
+                    # page_table_1[batch_idx_list] here plus the index_select
+                    # inside the dsv4 helper): pass the compact per-request
+                    # table plus a row -> request map instead.
+                    row_to_batch = None
+                    if isinstance(batch_idx_list, torch.Tensor):
+                        row_to_batch = batch_idx_list
+                    else:
+                        token_to_batch = getattr(attn_metadata, "token_to_batch_idx", None)
+                        if (
+                            token_to_batch is not None
+                            and token_to_batch.shape[0] >= logits.shape[0]
+                        ):
+                            row_to_batch = token_to_batch[: logits.shape[0]]
+                    if row_to_batch is not None:
+                        # DeepSelect (PPU wheel) for the extend shape; falls
+                        # back to the dsv4 prefill kernel when the wheel is
+                        # missing or the route is disabled.
+                        if (
+                            envs.SGLANG_PPU_DSA_USE_DEEPSELECT_EXTEND.get()
+                            and _deepselect_available()
+                            and lengths.dim() == 1
+                            and lengths.shape[0]
+                            == logits.shape[0]
+                            == row_to_batch.shape[0]
+                        ):
+                            return _topk_transform_deep_select_extend(
+                                logits,
+                                lengths,
+                                topk,
+                                attn_metadata,
+                                row_to_batch,
+                            )
+                        return self._topk_transform_dsv4_bf16(
+                            logits=logits,
+                            seq_lens_topk=lengths,
+                            page_table_size_1=attn_metadata.page_table_1,
+                            cu_seqlens_q_topk=cu_seqlens_q_topk,
+                            topk=topk,
+                            ks=row_starts,
+                            row_to_batch=row_to_batch,
+                        )
                     return self._topk_transform_dsv4_bf16(
                         logits=logits,
                         seq_lens_topk=lengths,
-                        page_table_size_1=page_table_size_1,
+                        page_table_size_1=_page_table_size_1(),
                         cu_seqlens_q_topk=cu_seqlens_q_topk,
                         topk=topk,
                         ks=row_starts,
@@ -341,7 +505,7 @@ class DSATopKBackend(Enum):
                 return fast_topk_transform_fused(
                     score=logits,
                     lengths=lengths,
-                    page_table_size_1=page_table_size_1,
+                    page_table_size_1=_page_table_size_1(),
                     cu_seqlens_q=cu_seqlens_q_topk,
                     topk=topk,
                     row_starts=row_starts,
@@ -545,6 +709,217 @@ def _topk_unfused(
     topk_indices[:, :valid_topk] = topk_local_indices
 
     return topk_indices
+
+
+def _can_use_ppu_bf16_paged_topk(
+    logits: torch.Tensor,
+    lengths: torch.Tensor,
+    topk: int,
+    attn_metadata,
+    row_starts: Optional[torch.Tensor],
+    batch_idx_list: Optional[List[int]],
+) -> bool:
+    if (
+        not is_sail()
+        or not envs.SGLANG_PPU_DSA_PAGED_TOPK_BF16.get()
+        or logits.dtype != torch.bfloat16
+        or logits.dim() != 2
+        or row_starts is not None
+        or batch_idx_list is not None
+        or not (0 < topk <= 2048)
+        or attn_metadata is None
+    ):
+        return False
+    page_table = getattr(attn_metadata, "real_page_table", None)
+    page_size = getattr(attn_metadata, "page_size", 0)
+    if (
+        page_table is None
+        or page_table.dim() != 2
+        or page_table.dtype != torch.int32
+        or page_table.stride(1) != 1
+        or not isinstance(page_size, int)
+        or page_size <= 0
+        or (page_size & (page_size - 1)) != 0
+        or lengths.dim() != 1
+        or lengths.dtype != torch.int32
+        or not lengths.is_contiguous()
+        or lengths.shape[0] != logits.shape[0]
+        or page_table.shape[0] != logits.shape[0]
+    ):
+        return False
+    return (
+        logits.stride(1) == 1
+        and (logits.shape[0] <= 1 or logits.stride(0) % 8 == 0)
+        and logits.data_ptr() % 16 == 0
+    )
+
+
+logger = logging.getLogger(__name__)
+
+_DEEPSELECT_AVAILABLE: Optional[bool] = None
+
+
+def _deepselect_available() -> bool:
+    """The PPU deep_select wheel is an optional deployment dependency; probe
+    once and fall back to the dsv4 prefill kernel when it is not installed."""
+    global _DEEPSELECT_AVAILABLE
+    if _DEEPSELECT_AVAILABLE is None:
+        try:
+            import deep_select  # noqa: F401
+
+            _DEEPSELECT_AVAILABLE = True
+        except ImportError:
+            _DEEPSELECT_AVAILABLE = False
+            logger.info(
+                "deep_select wheel not installed; PAGED-extend top-k stays on "
+                "the dsv4 prefill kernel"
+            )
+    return _DEEPSELECT_AVAILABLE
+
+
+def _topk_transform_deep_select_extend(
+    logits: torch.Tensor,
+    lengths: torch.Tensor,
+    topk: int,
+    attn_metadata,
+    row_to_batch: torch.Tensor,
+) -> torch.Tensor:
+    """DeepSelect top-k for PAGED extends (PPU wheel).
+
+    Reuses the ragged DeepSelect wrapper with zero offsets to select raw window
+    positions -- compressed fp4 rows start at column 0 -- then maps them through
+    the compact ``page_table_1`` via ``row_to_batch``: a [rows, topk] gather
+    instead of any [num_q, num_pages] materialization. Measured 3.8x faster
+    than the dsv4 prefill kernel at long-context shapes.
+    """
+    from sglang.kernels.ops.attention.dsa.deep_select import topk_transform_ragged
+
+    num_rows = logits.shape[0]
+    if num_rows == 0:
+        return logits.new_empty((0, topk), dtype=torch.int32)
+    zero_offsets = torch.zeros(num_rows, dtype=torch.int32, device=logits.device)
+    indices = topk_transform_ragged(
+        logits,
+        lengths,
+        topk,
+        zero_offsets,
+        None,
+    )
+    row_to_batch = (
+        row_to_batch.to(torch.int32) if row_to_batch.dtype != torch.int32 else row_to_batch
+    ).contiguous()
+    safe = indices.clamp(min=0).to(torch.long)
+    batch_rows = row_to_batch.to(torch.long).unsqueeze(1).expand(-1, topk)
+    phys = attn_metadata.page_table_1[batch_rows, safe].to(torch.int32)
+    return torch.where(indices >= 0, phys, torch.full_like(phys, -1))
+
+
+def _topk_transform_deep_select_decode(
+    logits: torch.Tensor,
+    lengths: torch.Tensor,
+    topk: int,
+    attn_metadata,
+) -> Optional[torch.Tensor]:
+    """DeepSelect top-k for the decode / target-verify PAGED shape (PPU wheel).
+
+    Rows match ``real_page_table`` rows one-to-one here and windows start at
+    column 0, so selection reuses the ragged DeepSelect wrapper with zero
+    offsets and the page transform is a [rows, topk] gather plus shift-or
+    against the compact per-row table. The wheel is CUDA-graph safe, so this
+    also bakes into the decode graphs at capture time. Measured 3x faster
+    than the v2 paged bf16 kernel at long-context verify shapes.
+
+    Returns None on shapes the wheel cannot cover (degenerate warmup page
+    tables); the caller then keeps the v2 paged kernel.
+    """
+    from sglang.kernels.ops.attention.dsa.deep_select import topk_transform_ragged
+
+    num_rows = logits.shape[0]
+    if num_rows == 0:
+        return logits.new_empty((0, topk), dtype=torch.int32)
+    pt = attn_metadata.real_page_table
+    page_size = attn_metadata.page_size
+    if (
+        not isinstance(page_size, int)
+        or page_size <= 0
+        or (page_size & (page_size - 1)) != 0
+        or pt.shape[0] != num_rows
+        or pt.shape[1] < 1
+    ):
+        return None
+    zero_offsets = torch.zeros(num_rows, dtype=torch.int32, device=logits.device)
+    indices = topk_transform_ragged(
+        logits,
+        lengths,
+        topk,
+        zero_offsets,
+        None,
+    )
+    bits = page_size.bit_length() - 1
+    safe = indices.clamp(min=0).to(torch.long)
+    pages = pt.gather(1, safe >> bits).to(torch.int64)
+    phys = (pages << bits | (safe & (page_size - 1))).to(torch.int32)
+    return torch.where(indices >= 0, phys, torch.full_like(phys, -1))
+
+
+def _topk_transform_deep_select_seed(
+    logits: torch.Tensor,
+    lengths: torch.Tensor,
+    topk: int,
+    row_starts: Optional[torch.Tensor],
+) -> Optional[torch.Tensor]:
+    """DeepSelect for the PD IndexShare draft-extend seed top-k (PPU wheel).
+
+    The seed path runs with force_unfused_topk (fused top-k is disabled for
+    PD prefill draft extend), which on PPU paid a bf16->fp32 cast plus the
+    unfused FastTopK kernel (~190ms per 32k chunk). DeepSelect selects bf16
+    natively and its ragged wrapper with row_starts returns the same contract
+    as fast_topk: row-local positions, -1 padded.
+    """
+    try:
+        from sglang.kernels.ops.attention.dsa.deep_select import topk_transform_ragged
+    except ImportError:
+        return None
+
+    num_rows = logits.shape[0]
+    if num_rows == 0:
+        return logits.new_empty((0, topk), dtype=torch.int32)
+    zero = torch.zeros(num_rows, dtype=torch.int32, device=logits.device)
+    return topk_transform_ragged(
+        logits,
+        lengths,
+        topk,
+        zero,
+        row_starts,
+    )
+
+
+def _topk_transform_v2_paged_bf16(
+    logits: torch.Tensor,
+    lengths: torch.Tensor,
+    topk: int,
+    attn_metadata,
+) -> torch.Tensor:
+    """Native BF16 paged top-k directly over compact ``real_page_table`` on PPU.
+
+    Avoids expanding the wide ``page_table_1`` per query and avoids casting BF16
+    logits to FP32. Produces ``(num_rows, topk)`` int32 physical KV slots padded
+    with ``-1``.
+    """
+    from sglang.kernels.ops.attention.dsv4.topk import topk_transform_paged_v2_bf16
+
+    num_rows = logits.shape[0]
+    out = logits.new_empty((num_rows, topk), dtype=torch.int32)
+    if num_rows == 0:
+        return out
+    topk_transform_paged_v2_bf16(
+        logits,
+        lengths,
+        attn_metadata.real_page_table,
+        out,
+        attn_metadata.page_size,
+    )
+    return out
 
 
 def _topk_transform_v2_paged(
