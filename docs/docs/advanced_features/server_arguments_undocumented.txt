@@ -50,7 +50,6 @@
 --hicache-storage-prefetch-retry-max-attempts
 --hicache-storage-prefetch-retry-poll-interval
 --http2-initial-connection-window-size
---linear-attn-verify-backend
 --linear-replayssm-cache-len
 --max-ep-size
 --min-free-slots-delay

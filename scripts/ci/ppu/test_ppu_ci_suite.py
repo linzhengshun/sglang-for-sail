@@ -219,7 +219,7 @@ class TestPPUCISuite(unittest.TestCase):
                         {test.filename for test in execute.call_args.args[0]}, expected
                     )
 
-    def test_ppu_suite_contains_smoke_and_native_q8_files(self):
+    def test_ppu_suite_contains_model_numerical_and_benchmark_files(self):
         registered = RUNNER.parent / "registered"
         for board, expected in (
             (
@@ -227,6 +227,8 @@ class TestPPUCISuite(unittest.TestCase):
                 [
                     "core/test_basic_sanity_eagle3.py",
                     "core/test_basic_sanity_dflash.py",
+                    "kernels/ops/attention/test_flashkda_replayssm_ppu.py",
+                    "kernels/benchmark/attention/bench_flashkda_replayssm_ppu.py",
                     "kernels/ops/attention/test_dsa_native_q8_ppu.py",
                     "kernels/benchmark/attention/bench_dsa_native_q8_ppu.py",
                 ],
