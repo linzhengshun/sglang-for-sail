@@ -274,14 +274,19 @@ class SchedulerPoolStatsObserver:
         if is_cp_sharded_padded():
             available_size = from_cp_sharded(available_size)
         evictable_size = self.tree_cache.evictable_size()
-        num_used = full.capacity - (available_size + evictable_size)
-        token_usage = num_used / full.capacity
+        capacity = full.capacity
+        if self.enable_hisparse:
+            capacity = getattr(
+                self.token_to_kv_pool_allocator, "size_full", capacity
+            )
+        num_used = capacity - (available_size + evictable_size)
+        token_usage = num_used / capacity
         return PoolStats(
             full_num_used=num_used,
             full_token_usage=token_usage,
             full_available_size=available_size,
             full_evictable_size=evictable_size,
-            full_capacity=full.capacity,
+            full_capacity=capacity,
         )
 
     def _get_hisparse_token_info(self, pool_stats: PoolStats) -> PoolStats:

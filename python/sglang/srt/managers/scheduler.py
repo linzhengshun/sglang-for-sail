@@ -1208,6 +1208,7 @@ class Scheduler(
         # Prepare KV cache pools for all workers
         tic = time.perf_counter()
         self.init_memory_pools()
+        self.maybe_init_shared_hisparse_hicache()
         self.kv_cache_allocation_time = time.perf_counter() - tic
         if self.enable_unified_memory:
             # The first compaction move must not happen while serving with a
@@ -1382,13 +1383,30 @@ class Scheduler(
             startup_available_gpu_memory_gb=self.startup_available_gpu_memory_gb,
         )
 
+    def maybe_init_shared_hisparse_hicache(self):
+        if not (self.enable_hisparse and self.enable_hierarchical_cache):
+            return
+        from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
+            build_dsa_hisparse_hicache_group,
+        )
+
+        model_runner = self.tp_worker.model_runner
+        group = build_dsa_hisparse_hicache_group(
+            kvcache=model_runner.token_to_kv_pool_allocator.get_kvcache(),
+            page_size=self.page_size,
+            mtp_draft_device_pools=model_runner.mtp_draft_device_pools,
+        )
+        model_runner.shared_hisparse_hicache_group = group
+        model_runner.maybe_init_hisparse_coordinator(host_pool_group=group)
+
     def init_hisparse_coordinator(self) -> None:
         self.hisparse_coordinator: Optional[HiSparseCoordinator] = None
         if not self.enable_hisparse:
             return
 
-        # Coordinator was created inside ModelRunner.initialize() before CUDA graph capture.
+        # Coordinator was created before CUDA graph capture.
         self.hisparse_coordinator = self.tp_worker.model_runner.hisparse_coordinator
+        self.hisparse_coordinator.bind_hicache(self.tree_cache)
         self.hisparse_coordinator.set_decode_producer_stream(self.forward_stream)
 
     def init_running_status(self):

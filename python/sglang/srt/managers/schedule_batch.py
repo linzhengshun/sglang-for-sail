@@ -269,6 +269,9 @@ class ReqKvInfo:
     cache_inserted_len: int = 0
     kv_committed_len: int = 0  # KV content committed up to here, <= kv_allocated_len
     kv_allocated_len: int = 0
+    # PD suffix starts here for HiSparse host-prefix borrowing. Unlike
+    # cache_protected_len, this does not transfer logical device-page ownership.
+    pd_decode_prefix_len: int = 0
 
     # Each window's slots in [window_dead_lo(page_size), get_evicted_seqlen(its
     # sub-pool)) are freed; every window keeps its own cursor, by sub-pool name.
@@ -1507,6 +1510,7 @@ class Req(ReqDllmMixin):
         self.routed_experts = None
         self.indexer_topk = None
         self.last_node = None
+        self.kv.pd_decode_prefix_len = 0
         self.kv_rotation_base = None
         self.num_matched_prefix_tokens = 0
         self.lock = None

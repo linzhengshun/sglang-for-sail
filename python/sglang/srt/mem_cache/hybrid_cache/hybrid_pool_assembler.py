@@ -2444,6 +2444,17 @@ class _KvStrategy(StackStrategy):
             return False
         return components == {ComponentType.FULL}
 
+def build_dsa_hisparse_hicache_group(
+    *, kvcache: Any, page_size: int, mtp_draft_device_pools: tuple[Any, ...]
+) -> HostPoolGroup:
+    config = prepare_host_pool_config(
+        root=kvcache,
+        full_layer_mapping={i: i for i in range(kvcache.layer_num)},
+        transfer_layer_id_max=kvcache.layer_num,
+        transfer_page_size=page_size,
+        packed_draft_device_pools=mtp_draft_device_pools,
+    )
+    return build_host_pool_group(config=config)
     def build_direct_linker_pool_group(self, *, kvcache, params, page_size):
         from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
             _build_kv_device_pool_group,
@@ -2474,7 +2485,19 @@ class _KvStrategy(StackStrategy):
             transfer_page_size=params.page_size,
             packed_draft_device_pools=params.mtp_draft_device_pools,
         )
-        host_pool_group = build_host_pool_group(config=config)
+        host_pool_group = getattr(params, "shared_hisparse_hicache_group", None)
+        if host_pool_group is None:
+            host_pool_group = build_host_pool_group(config=config)
+        else:
+            assert host_pool_group.anchor_entry.device_pool is kvcache
+            assert host_pool_group.page_size == params.page_size
+            assert host_pool_group.anchor_entry.packed_draft_device_pools == tuple(
+                params.mtp_draft_device_pools
+            )
+            logger.info(
+                "Reusing HiSparse host pool group=%d for HiCache",
+                id(host_pool_group),
+            )
         cache_controller = _build_cache_controller(
             params=params,
             host_pool_group=host_pool_group,

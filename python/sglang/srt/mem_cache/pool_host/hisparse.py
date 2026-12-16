@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import Callable, Optional
 
 import torch
 
@@ -22,6 +22,7 @@ class HiSparseHostPoolMixin:
         req_pool_idx: int,
         start_pos: int,
         num_tokens: int,
+        reclaim: Optional[Callable[[int], None]] = None,
     ) -> torch.Tensor:
         """Allocate request host slots by page and return token-granular slots."""
         device = req_to_host_pool.device
@@ -36,6 +37,9 @@ class HiSparseHostPoolMixin:
         if page_end > allocated_len:
             num_new_pages = (page_end - allocated_len) // self.page_size
             host_locs = self.alloc_page(num_new_pages)
+            if host_locs is None and reclaim is not None:
+                reclaim(page_end - allocated_len)
+                host_locs = self.alloc_page(num_new_pages)
             if host_locs is None:
                 logger.error(
                     "HiSparse: host mem pool alloc failed for %d host pages "
