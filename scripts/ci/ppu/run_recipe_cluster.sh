@@ -807,6 +807,7 @@ if os.environ["TIER"] == "legacy":
         "PPU_CI_EAGLE3_MODEL_PATH",
         "PPU_CI_DFLASH_MODEL_PATH",
         "PPU_CI_EVAL_CACHE",
+        "PPU_CI_FP8_ONLY",
     ]
     if os.environ.get("PPU_CI_SMALL_MODEL_PATH"):
         keys.append("PPU_CI_SMALL_MODEL_PATH")
