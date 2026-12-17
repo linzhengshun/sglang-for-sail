@@ -2140,6 +2140,19 @@ class ModelRunner:
         reinit_attn_backend: bool = False,
         split_forward_count: int = 1,
     ) -> ModelRunnerOutput:
+        if (
+            forward_batch.forward_mode.is_decode()
+            and get_parallel().enable_dsa_cache_layer_split
+        ):
+            # The layer-split pool only materializes CP-rank-owned layers and
+            # broadcasts per layer on the extend path; a decode batch would
+            # read stale remote scratch buffers instead of this layer's KV.
+            raise RuntimeError(
+                "DSA cache layer split has no decode-side layer broadcast; "
+                "standalone layer-split workers serve prefill-only workloads "
+                "(requests must finish in the prefill step, e.g. "
+                "max_new_tokens=1)."
+            )
         prepare = getattr(self.model, "prepare_for_forward", None)
         if prepare is not None:
             prepare(forward_batch)
