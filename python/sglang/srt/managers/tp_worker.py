@@ -548,10 +548,16 @@ class TpModelWorker(BaseTpWorker):
             self.hicache_layer_transfer_counter.set_consumer(consumer_index)
 
     def get_worker_info(self):
-        # The runner already reports logical DCP capacity.
-        kv_capacity = (
-            self.model_runner.effective_logical_max_total_num_tokens
-            * page_interleave_shard_size(self.model_runner.token_to_kv_pool_allocator)
+        # The runner already reports logical DCP capacity. HiSparse keeps only a
+        # top-k working set on device, so a single request is bounded by the
+        # host-backed logical pool rather than the device working-set pool.
+        capacity = (
+            self.model_runner.max_token_pool_size
+            if self.model_runner.enable_hisparse
+            else self.model_runner.effective_logical_max_total_num_tokens
+        )
+        kv_capacity = capacity * page_interleave_shard_size(
+            self.model_runner.token_to_kv_pool_allocator
         )
         if is_cp_sharded_padded():
             kv_capacity = from_cp_sharded(kv_capacity)

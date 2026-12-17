@@ -194,7 +194,7 @@ def load_cache_to_device_buffer_spec_mla(
         device_locs is not None,
         host_binding is not None,
         # Draft and verification reuse metadata without changing its hash layout.
-        min(SPEC_SWAP_MAX_OCCURRENCES, state.scratch_state.size(1) // 5),
+        min(SPEC_SWAP_MAX_OCCURRENCES, state.scratch_state.size(1) // 9),
     )
     empty_device = torch.empty(0, device=device_buffer.device)
 

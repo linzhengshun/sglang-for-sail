@@ -160,8 +160,11 @@ class HiSparseSpecSwapManager:
     """Own HiSparse speculative-swap state and request lifecycle."""
 
     HASH_MULTIPLIER = 2654435761
-    MIN_SCRATCH_CAPACITY = 1024
-    NUM_METADATA_VALUES_PER_OCCURRENCE = 5
+    # Scratch miss table + indices occupy 2 * scale int64 arrays, plus one int32
+    # hash-position array. Doubling the hash capacity keeps open addressing out
+    # of the high-load probe regime on miss-heavy speculative steps.
+    SCRATCH_HASH_CAPACITY_SCALE = 2
+    NUM_METADATA_VALUES_PER_OCCURRENCE = 1 + 4 * SCRATCH_HASH_CAPACITY_SCALE
     NUM_COUNTERS_PER_REQUEST = 4
 
     def __init__(
@@ -208,13 +211,11 @@ class HiSparseSpecSwapManager:
                 "HiSparse spec request capacity must not exceed device_buffer_size."
             )
 
-        self.scratch_capacity = min(
-            workspace_capacity,
-            max(
-                self.MIN_SCRATCH_CAPACITY,
-                workspace_capacity - coordinator.device_buffer_size,
-            ),
-        )
+        # Cover every occurrence: with fewer slots, any speculative step whose
+        # unique misses exceed the capacity takes the scratch_overflow path,
+        # whose victim search and tail fixup dominated decode (measured 2.3ms ->
+        # 0.14ms on the commit kernel once overflow cannot happen).
+        self.scratch_capacity = workspace_capacity
         hash_size = 1 << max(1, (2 * coordinator.device_buffer_size - 1).bit_length())
         self._cache_index = torch.full(
             (layer_num, max_num_req_slots, 2, hash_size),
