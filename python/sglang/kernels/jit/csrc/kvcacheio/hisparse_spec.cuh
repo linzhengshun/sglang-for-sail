@@ -25,10 +25,16 @@ using BallotMask = unsigned int;
 constexpr BallotMask FULL_WARP_MASK = 0xFFFFFFFFu;
 #endif
 constexpr int64_t HASH_DELETED = -2;
-constexpr int32_t COMPACT_HASH_BITS = 13;
+// The scratch miss table must stay sparsely loaded. Sizing it at exactly
+// NUM_STEPS * NUM_TOP_K put it at 100% load whenever a speculative step brought
+// more than half unique misses, and open-addressed probe lengths then grew
+// superlinearly (measured 0.04ms -> 13.7ms as unique misses went 0.44x -> 1.0x
+// of the table). Double the capacity and widen the packed hash-position field.
+constexpr int32_t COMPACT_HASH_BITS = 14;
 constexpr int32_t COMPACT_HASH_MASK = (1 << COMPACT_HASH_BITS) - 1;
 constexpr int32_t COMPACT_APPROX_CLAIM_FLAG = int32_t{1} << 29;
 constexpr int32_t COMPACT_APPROX_ADMIT_FLAG = int32_t{1} << 30;
+constexpr int32_t SCRATCH_HASH_CAPACITY_SCALE = 2;
 constexpr int32_t APPROX_ADMISSION_STEPS = 1;
 constexpr int32_t CLOCK_VICTIM_SAMPLES = 6;
 constexpr uint32_t HASH_DEGRADED_FLAG = uint32_t{1} << 31;
@@ -147,7 +153,22 @@ __device__ __forceinline__ int ring_hash_slot_secondary(int32_t key, int64_t has
   return static_cast<int>(hash & static_cast<uint32_t>(hash_size - 1));
 }
 
+// Read a cell that other threads publish through atomics. atomicCAS(p, 0, 0)
+// also returns the cell, but it is a read-modify-write: lanes waiting on the
+// same hash slot then serialise on one cache line and generate write traffic
+// for a value nobody changes. A volatile read observes the same publication
+// order without claiming the line.
+__device__ __forceinline__ unsigned long long read_published_u64(
+    const unsigned long long* __restrict__ address) {
+  return *reinterpret_cast<const volatile unsigned long long*>(address);
+}
+
 __device__ __forceinline__ bool mark_cache_epoch(int32_t* __restrict__ cache_ref, int32_t cache_epoch) {
+  // Duplicate occurrences across speculative steps re-mark the same slot. The
+  // exchange is only needed on the first mark, so check first and skip the RMW.
+  if (*reinterpret_cast<const volatile int32_t*>(cache_ref) == cache_epoch) {
+    return false;
+  }
   return atomicExch(cache_ref, cache_epoch) != cache_epoch;
 }
 
@@ -439,6 +460,7 @@ __global__ void load_cache_to_device_buffer_spec_gather_kernel(
   const int bid = blockIdx.x;
   const int tid = threadIdx.x;
   constexpr int64_t total_occurrences = NUM_STEPS * NUM_TOP_K;
+  constexpr int64_t scratch_hash_capacity = SCRATCH_HASH_CAPACITY_SCALE * total_occurrences;
   int32_t* req_top_k_device_locs = top_k_device_locs + bid * top_k_device_locs_stride;
   if (bid >= num_real_reqs[0]) {
     if constexpr (RecordMissPlan) {
@@ -469,8 +491,8 @@ __global__ void load_cache_to_device_buffer_spec_gather_kernel(
   int32_t* req_scratch_locs = miss_workspace.locs + rid * miss_workspace.loc_stride;
   int32_t* req_scratch_tokens = miss_workspace.metadata + rid * miss_workspace.metadata_stride;
   auto* req_scratch_table = reinterpret_cast<unsigned long long*>(req_scratch_tokens);
-  auto* req_scratch_indices = req_scratch_table + total_occurrences;
-  int32_t* req_compact_hash_positions = req_scratch_tokens + 4 * total_occurrences;
+  auto* req_scratch_indices = req_scratch_table + scratch_hash_capacity;
+  int32_t* req_compact_hash_positions = req_scratch_tokens + 4 * scratch_hash_capacity;
   int32_t* req_work_count = miss_workspace.counters + miss_workspace.counter_capacity + rid;
   int32_t* req_union_hit_count = miss_workspace.counters + 2 * miss_workspace.counter_capacity + rid;
   int32_t* req_scratch_generation = miss_workspace.counters + 3 * miss_workspace.counter_capacity + rid;
@@ -528,12 +550,12 @@ __global__ void load_cache_to_device_buffer_spec_gather_kernel(
     } else {
       src_loc = req_host_cache_locs[token];
       if (src_loc >= 0) {
-        int32_t hash_pos = hash_slot(token, static_cast<int>(total_occurrences));
+        int32_t hash_pos = hash_slot(token, static_cast<int>(scratch_hash_capacity));
         const auto epoch_bits = static_cast<unsigned long long>(static_cast<uint32_t>(scratch_epoch)) << 32;
         const auto token_bits = static_cast<uint32_t>(token);
         const auto packed = epoch_bits | token_bits;
-        for (int64_t attempt = 0; attempt < total_occurrences; ++attempt) {
-          auto old = atomicCAS(req_scratch_table + hash_pos, 0ull, 0ull);
+        for (int64_t attempt = 0; attempt < scratch_hash_capacity; ++attempt) {
+          auto old = read_published_u64(req_scratch_table + hash_pos);
           if (static_cast<uint32_t>(old >> 32) != static_cast<uint32_t>(scratch_epoch)) {
             const auto claimed = atomicCAS(req_scratch_table + hash_pos, old, packed);
             if (claimed == old) {
@@ -553,9 +575,13 @@ __global__ void load_cache_to_device_buffer_spec_gather_kernel(
             continue;
           }
           if (static_cast<uint32_t>(old) == token_bits) {
-            auto index_entry = atomicCAS(req_scratch_indices + hash_pos, 0ull, 0ull);
+            auto index_entry = read_published_u64(req_scratch_indices + hash_pos);
             while (static_cast<uint32_t>(index_entry >> 32) != static_cast<uint32_t>(scratch_epoch)) {
-              index_entry = atomicCAS(req_scratch_indices + hash_pos, 0ull, 0ull);
+              // The owner publishes with __threadfence + atomicExch, so a plain
+              // read is enough to observe it; spinning with atomicCAS turned
+              // every waiting lane into a writer on the same cache line.
+              __nanosleep(32);
+              index_entry = read_published_u64(req_scratch_indices + hash_pos);
             }
             const int32_t unique_idx = static_cast<int32_t>(static_cast<uint32_t>(index_entry));
             if (unique_idx < miss_workspace.loc_stride) {
@@ -563,7 +589,7 @@ __global__ void load_cache_to_device_buffer_spec_gather_kernel(
             }
             break;
           }
-          hash_pos = next_hash_slot(hash_pos, static_cast<int>(total_occurrences));
+          hash_pos = next_hash_slot(hash_pos, static_cast<int>(scratch_hash_capacity));
         }
       }
     }
@@ -575,10 +601,19 @@ __global__ void load_cache_to_device_buffer_spec_gather_kernel(
     loc = owner_loc;
     cache_slot = owner_cache_slot;
   }
+  bool newly_marked = false;
   if (cache_slot >= 0) {
-    if (mark_cache_epoch(req_cache_ref_bits + cache_slot, cache_epoch)) {
-      atomicAdd(req_union_hit_count, 1);
-    }
+    newly_marked = mark_cache_epoch(req_cache_ref_bits + cache_slot, cache_epoch);
+  }
+  // Aggregate the per-request counter once per warp instead of once per newly
+  // marked slot; only the total is consumed, so no per-lane ordinal is lost.
+  const BallotMask marked_mask = __ballot_sync(FULL_WARP_MASK, newly_marked);
+  if (lane_id == 0 && marked_mask != 0) {
+#ifdef USE_ROCM
+    atomicAdd(req_union_hit_count, __popcll(marked_mask));
+#else
+    atomicAdd(req_union_hit_count, __popc(marked_mask));
+#endif
   }
   if (occ < total_occurrences) {
     req_top_k_device_locs[occ] = loc;
@@ -634,6 +669,7 @@ __global__ void load_cache_to_device_buffer_spec_commit_kernel(
   const int lane_id = threadIdx.x % WARP_SIZE;
   const int64_t rid = req_pool_indices[bid];
   constexpr int64_t total_occurrences = NUM_STEPS * NUM_TOP_K;
+  constexpr int64_t scratch_hash_capacity = SCRATCH_HASH_CAPACITY_SCALE * total_occurrences;
   using RingState = PackedRingState<HOT_BUFFER_SIZE>;
   const int32_t packed_ring_state = cache_state.ring_state[rid];
   const int32_t cache_epoch = RingState::next_epoch(packed_ring_state);
@@ -647,8 +683,8 @@ __global__ void load_cache_to_device_buffer_spec_commit_kernel(
   int32_t* req_scratch_locs = miss_workspace.locs + rid * miss_workspace.loc_stride;
   int32_t* req_scratch_tokens = miss_workspace.metadata + rid * miss_workspace.metadata_stride;
   const auto* req_scratch_table = reinterpret_cast<const unsigned long long*>(req_scratch_tokens);
-  auto* req_scratch_indices = reinterpret_cast<unsigned long long*>(req_scratch_tokens) + total_occurrences;
-  int32_t* req_compact_hash_positions = req_scratch_tokens + 4 * total_occurrences;
+  auto* req_scratch_indices = reinterpret_cast<unsigned long long*>(req_scratch_tokens) + scratch_hash_capacity;
+  int32_t* req_compact_hash_positions = req_scratch_tokens + 4 * scratch_hash_capacity;
   const int64_t* req_host_cache_locs = host_cache_locs + rid * host_stride;
   const int32_t* req_top_k_tokens = top_k_tokens + bid * top_k_tokens_stride;
   int32_t* req_top_k_device_locs = top_k_device_locs + bid * top_k_device_locs_stride;
@@ -718,7 +754,7 @@ __global__ void load_cache_to_device_buffer_spec_commit_kernel(
       const int32_t unique_idx = scratch_union_lookup(
           req_scratch_table,
           req_scratch_indices,
-          static_cast<int32_t>(total_occurrences),
+          static_cast<int32_t>(scratch_hash_capacity),
           static_cast<uint32_t>(scratch_epoch),
           token);
       if (unique_idx >= 0 && unique_idx < miss_workspace.loc_stride) {
@@ -891,8 +927,8 @@ __global__ void load_cache_to_device_buffer_spec_commit_kernel(
         continue;
       }
 
-      int32_t hash_pos = hash_slot(token, static_cast<int>(total_occurrences));
-      for (int64_t attempt = 0; attempt < total_occurrences; ++attempt) {
+      int32_t hash_pos = hash_slot(token, static_cast<int>(scratch_hash_capacity));
+      for (int64_t attempt = 0; attempt < scratch_hash_capacity; ++attempt) {
         const auto packed = req_scratch_table[hash_pos];
         if (static_cast<uint32_t>(packed >> 32) != static_cast<uint32_t>(scratch_epoch)) {
           break;
@@ -907,7 +943,7 @@ __global__ void load_cache_to_device_buffer_spec_commit_kernel(
           }
           break;
         }
-        hash_pos = next_hash_slot(hash_pos, static_cast<int>(total_occurrences));
+        hash_pos = next_hash_slot(hash_pos, static_cast<int>(scratch_hash_capacity));
       }
     }
   }
@@ -986,7 +1022,8 @@ void load_cache_to_device_buffer_spec(
       "speculative cache_policy must contain one CLOCK control row and one reference-epoch row per request.");
   RuntimeCheck(
       scratch_state.ndim() == 2 && scratch_state.shape()[0] >= num_request_slots + 1 &&
-          scratch_state.shape()[1] >= 4 * num_request_slots && scratch_state.shape()[1] >= 5 * total_occurrences,
+          scratch_state.shape()[1] >= 4 * num_request_slots &&
+          scratch_state.shape()[1] >= (1 + SCRATCH_HASH_CAPACITY_SCALE * 4) * total_occurrences,
       "speculative scratch_state must contain one counter row and one miss-metadata row per request.");
   RuntimeCheck(scratch_state.strides()[0] % 2 == 0, "speculative scratch metadata stride must be 64-bit aligned.");
 

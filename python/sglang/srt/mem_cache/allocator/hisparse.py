@@ -116,6 +116,27 @@ class HiSparseTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             self.hisparse_attn_allocator.available_size(),
         )
 
+    def max_new_tokens_for_memory(
+        self,
+        input_tokens: int,
+        max_new_tokens: int,
+        *,
+        token_capacity: int,
+        sliding_window_size: int | None,
+        chunk_size: int | None,
+    ) -> int | None:
+        # The caller's capacity is the device working-set pool, which only holds
+        # top-k slices. A prompt lives in the host-backed logical space, so bound
+        # generation by size_full instead. HiSparse rejects DCP and KV sharding,
+        # so no distributed widening applies here.
+        return super().max_new_tokens_for_memory(
+            input_tokens,
+            max_new_tokens,
+            token_capacity=self._size_full,
+            sliding_window_size=sliding_window_size,
+            chunk_size=chunk_size,
+        )
+
     def get_kvcache(self):
         return self._kvcache
 
