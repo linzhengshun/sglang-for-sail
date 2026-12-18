@@ -160,6 +160,14 @@ def check_mega_moe_shapes(hidden: int, intermediate: int, mma_type: str) -> None
         )
 
 
+def _mega_moe_fp8_quantization(experts) -> str:
+    return (
+        "blockwise"
+        if getattr(experts, "_mega_moe_fp8_blockwise", False)
+        else "channelwise"
+    )
+
+
 def _get_mega_moe_symm_buffer(
     group,
     num_experts: int,
@@ -171,12 +179,18 @@ def _get_mega_moe_symm_buffer(
     *,
     mma_type: str,
     activation: str = "swiglu",
+    quantization: Optional[str] = None,
 ) -> SymmBuffer:
     import deep_gemm
 
     channelwise = _is_sail and mma_type == "fp8xfp8_channelwise"
     if _is_sail:
         mma_type = _ppu_mega_moe_mma_type(mma_type)
+    fp8_quant = (
+        ("channelwise" if channelwise else (quantization or "channelwise"))
+        if _is_sail and mma_type == "fp8xfp8"
+        else None
+    )
 
     with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
         key = (
@@ -187,7 +201,7 @@ def _get_mega_moe_symm_buffer(
             hidden,
             intermediate_hidden,
             mma_type,
-            channelwise,
+            fp8_quant,
             activation,
             num_shared_experts,
             deep_gemm.get_num_sms(),
@@ -196,8 +210,11 @@ def _get_mega_moe_symm_buffer(
         )
         buf = _MEGA_MOE_SYMM_BUFFER.get(key)
         if buf is None:
-            # DeepGEMM shares the MMA name, but the scale layouts need distinct buffers.
-            buffer_kwargs = {"quantization": "channelwise"} if channelwise else {}
+            # DeepGEMM supports channelwise and blockwise FP8 producers; the
+            # quantization mode must be part of the buffer key and dispatch.
+            buffer_kwargs = (
+                {"quantization": fp8_quant} if fp8_quant is not None else {}
+            )
             buf = deep_gemm.get_symm_buffer_for_mega_moe(
                 group,
                 num_experts,
@@ -444,6 +461,11 @@ def _mega_moe_buffer(moe: DeepseekV2MoE):
             0 if moe.mega_shared_l1_weights is None else moe.n_shared_experts
         ),
         mma_type=_mega_moe_mma_type(moe.experts),
+        quantization=(
+            _mega_moe_fp8_quantization(moe.experts)
+            if _mega_moe_mma_type(moe.experts) == "fp8xfp8"
+            else None
+        ),
     )
 
 
@@ -739,6 +761,11 @@ def run_mega_routed_experts(
             num_shared_experts=num_shared_experts,
             mma_type=mma_type,
             activation=activation,
+            quantization=(
+                _mega_moe_fp8_quantization(experts)
+                if mma_type == "fp8xfp8"
+                else None
+            ),
         )
 
     topk_ids_dtype = torch.int64 if _is_sail else torch.int32

@@ -126,8 +126,11 @@ def register_physical_weights(layer) -> None:
         ):
             raise RuntimeError("All UltraEP MegaMoE layers must share one expert layout")
 
-    layer.w13_weight.data, layer.w13_weight_scale.data = w1, s1
-    layer.w2_weight.data, layer.w2_weight_scale.data = w2, s2
+    layer.w13_weight.data, layer.w2_weight.data = w1, w2
+    if hasattr(layer, "w13_weight_scale"):
+        layer.w13_weight_scale.data, layer.w2_weight_scale.data = s1, s2
+    else:
+        layer.w13_weight_scale_inv.data, layer.w2_weight_scale_inv.data = s1, s2
     layer.mega_l1_weights = (w1, s1)
     layer.mega_l2_weights = (w2, s2)
     layer._ultra_ep_ppu_mega_manager = manager

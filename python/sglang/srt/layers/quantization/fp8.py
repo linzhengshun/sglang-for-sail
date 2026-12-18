@@ -1685,6 +1685,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         self.w2_weight_block_size: Optional[List[int]] = None
         self.is_fp4_expert = self.quant_config.is_fp4_experts
         self.dequant_fp4_to_fp8 = self.quant_config.dequant_fp4_to_fp8
+        self.use_ppu_mega_moe = _is_sail and get_moe_a2a_backend().is_megamoe()
         self.with_bias = False
         # The MxFP4 wrapper methods borrow this instance for weight loading;
         # they never call create_moe_runner, so moe_runner_config is unset.
@@ -2181,6 +2182,32 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         logger.warning_once("Dequantized FP4 MoE expert weights to FP8.")
 
     def process_weights_after_loading_block_quant(self, layer: Module) -> None:
+        if self.use_ppu_mega_moe and not self.is_fp4_expert:
+            if not self.block_quant:
+                raise ValueError(
+                    "PPU FP8 MegaMoE requires blockwise FP8 expert weights."
+                )
+            from deep_gemm import transform_weights_for_fp8_mega_moe
+
+            from sglang.srt.layers.moe.ultra_ep_ppu import mega_moe_runtime
+
+            l1, l2 = transform_weights_for_fp8_mega_moe(
+                (layer.w13_weight.data, layer.w13_weight_scale_inv.data),
+                (layer.w2_weight.data, layer.w2_weight_scale_inv.data),
+                quantization="blockwise",
+            )
+            layer.w13_weight.data = l1[0]
+            layer.w13_weight_scale_inv.data = l1[1]
+            layer.w2_weight.data = l2[0]
+            layer.w2_weight_scale_inv.data = l2[1]
+            layer.mega_l1_weights = l1
+            layer.mega_l2_weights = l2
+            layer._mega_moe_mma_type = "fp8xfp8"
+            layer._mega_moe_fp8_blockwise = True
+            if mega_moe_runtime.is_enabled():
+                mega_moe_runtime.register_physical_weights(layer)
+            layer._mega_moe_weights_built = True
+            return
         if _use_aiter and self.is_fp4_expert:
             if get_moe_a2a_backend().is_megamoe() and self.dequant_fp4_to_fp8:
                 raise ValueError(
@@ -3309,6 +3336,13 @@ class Fp8MoEMethod(FusedMoEMethodBase):
     ):
         self._owns_moe_runner = False
         self.moe_runner_config = moe_runner_config
+        if self.use_ppu_mega_moe:
+            if not self.block_quant or self.is_fp4_expert:
+                raise ValueError(
+                    "PPU FP8 MegaMoE requires blockwise FP8 expert weights."
+                )
+            self.runner = None
+            return
 
         # MXFP4 experts on NPU run through the ASCEND runner, which
         # quantizes activations internally.

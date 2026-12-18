@@ -130,6 +130,15 @@ _PPU_CHANNELWISE_FP8_ARCHS = frozenset(
 )
 
 
+def _ppu_blockwise_fp8_routed_experts(hf_quant_config: dict) -> bool:
+    block = hf_quant_config.get("weight_block_size")
+    return (
+        hf_quant_config.get("quant_method") == "fp8"
+        and isinstance(block, (list, tuple))
+        and len(block) == 2
+    )
+
+
 def _ppu_channelwise_fp8_routed_experts(hf_quant_config: dict) -> bool:
     if hf_quant_config.get("quant_method") != "compressed-tensors":
         return False
@@ -231,6 +240,9 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
     channelwise_fp8 = model_arch in _PPU_CHANNELWISE_FP8_ARCHS and (
         _ppu_channelwise_fp8_routed_experts(model_config.hf_quant_config)
     )
+    blockwise_fp8 = model_arch in _PPU_CHANNELWISE_FP8_ARCHS and (
+        _ppu_blockwise_fp8_routed_experts(model_config.hf_quant_config)
+    )
     _validate_ppu_ultra_ep(
         cfg, model_arch, model_config.hf_quant_config, channelwise_fp8
     )
@@ -246,7 +258,7 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
             server_args,
             model_arch,
             require_eager_decode_bound=sm80_int8,
-            ppu_channelwise_fp8=channelwise_fp8,
+            ppu_channelwise_fp8=channelwise_fp8 or blockwise_fp8,
         )
 
 
@@ -297,14 +309,16 @@ def _validate_ppu_ultra_ep(
         raise ValueError("UltraEP MegaMoE requires --disable-overlap-schedule.")
     if channelwise_fp8 is None:
         channelwise_fp8 = _ppu_channelwise_fp8_routed_experts(hf_quant_config)
+    quant_method = hf_quant_config.get("quant_method")
     if (
         model_arch not in ("GlmMoeDsaForCausalLM", "Glm5NextForConditionalGeneration")
         or not (
-            (
-                hf_quant_config.get("quant_method") == "compressed-tensors"
-                and channelwise_fp8
+            (quant_method == "compressed-tensors" and channelwise_fp8)
+            or quant_method == "mxfp4"
+            or (
+                quant_method == "fp8"
+                and _ppu_blockwise_fp8_routed_experts(hf_quant_config)
             )
-            or hf_quant_config.get("quant_method") == "mxfp4"
         )
         or not cfg.disable_shared_experts_fusion
         or cfg.enforce_shared_experts_fusion
