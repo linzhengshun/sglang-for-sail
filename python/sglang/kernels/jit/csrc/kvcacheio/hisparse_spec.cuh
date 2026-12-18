@@ -1049,11 +1049,12 @@ void load_cache_to_device_buffer_spec(
     tvm::ffi::TensorView host_binding) {
   using namespace host;
 
-  static_assert(NUM_STEPS >= 1 && NUM_STEPS <= 8, "HiSparse speculative swap requires 1-8 steps.");
+  static_assert(NUM_STEPS >= 1, "HiSparse speculative swap requires at least 1 step.");
   static_assert(NUM_TOP_K >= 1024, "HiSparse speculative swap requires top_k >= 1024.");
-  static_assert(NUM_STEPS * NUM_TOP_K <= 16384, "HiSparse speculative swap supports at most 16384 occurrences.");
   static_assert(
-      WORKSPACE_CAPACITY >= NUM_STEPS * NUM_TOP_K && WORKSPACE_CAPACITY <= 16384,
+      WORKSPACE_CAPACITY >= NUM_STEPS * NUM_TOP_K &&
+          static_cast<int64_t>(WORKSPACE_CAPACITY) * SCRATCH_HASH_CAPACITY_SCALE <=
+              static_cast<int64_t>(COMPACT_APPROX_CLAIM_FLAG),
       "HiSparse speculative metadata must cover every occurrence and fit the compact hash index.");
 
   const auto* device_locs_ptr = PassThroughDeviceLocs ? static_cast<const int32_t*>(device_locs.data_ptr()) : nullptr;

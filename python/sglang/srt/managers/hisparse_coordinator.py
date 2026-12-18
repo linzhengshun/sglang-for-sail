@@ -43,7 +43,6 @@ else:
         load_cache_to_device_buffer_mla,
         load_cache_to_device_buffer_spec_mla,
         SPEC_SWAP_MAX_OCCURRENCES,
-        SPEC_SWAP_MAX_STEPS,
     )
 
 from sglang.srt.configs.model_config import dsa_layer_skips_topk, is_deepseek_dsa
@@ -195,16 +194,17 @@ class HiSparseSpecSwapManager:
             raise ValueError("HiSparse speculative swap is unsupported on XPU.")
         if coordinator.is_dsv4_hisparse:
             raise ValueError("HiSparse spec swap currently supports DSA caches only.")
-        if not 2 <= num_draft_tokens <= SPEC_SWAP_MAX_STEPS or coordinator.top_k < 1024:
+        if num_draft_tokens < 2 or coordinator.top_k < 1024:
             raise ValueError(
-                f"HiSparse spec swap requires 2-{SPEC_SWAP_MAX_STEPS} draft tokens "
-                "and top_k >= 1024."
+                "HiSparse spec swap requires at least 2 draft tokens and top_k >= 1024."
             )
         workspace_capacity = num_draft_tokens * coordinator.top_k
+        # hisparse_spec.cuh packs the compact hash position below the two flag
+        # bits (COMPACT_APPROX_CLAIM_FLAG = 1 << 29), so the doubled scratch
+        # table must fit in 2**29 entries. No tighter step cap here.
         if workspace_capacity > SPEC_SWAP_MAX_OCCURRENCES:
             raise ValueError(
-                "HiSparse spec swap supports at most "
-                f"{SPEC_SWAP_MAX_OCCURRENCES} occurrences."
+                "HiSparse spec swap occurrence count exceeds the packed hash-position field."
             )
         if max_num_req_slots > coordinator.device_buffer_size:
             raise ValueError(
