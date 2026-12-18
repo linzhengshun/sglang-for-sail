@@ -375,7 +375,7 @@ def build_kv_cache(
         and get_disagg().disaggregation_mode == "prefill"
         and get_disagg().disaggregation_transfer_backend == "mooncake"
         and (parallel.enable_cp_tp_group_sharing or arch == "GlmMoeDsaForCausalLM")
-        and parallel.attn_cp_size == parallel.moe_ep_size == 8
+        and parallel.attn_cp_size == parallel.moe_ep_size and parallel.attn_cp_size in (8, 16)
         and parallel.cp_strategy == "interleave"
         and not parallel.dcp_enabled
         and not parallel.enable_kv_cache_sharding

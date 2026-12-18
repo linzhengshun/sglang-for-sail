@@ -29,8 +29,10 @@ constexpr int64_t HASH_DELETED = -2;
 // NUM_STEPS * NUM_TOP_K put it at 100% load whenever a speculative step brought
 // more than half unique misses, and open-addressed probe lengths then grew
 // superlinearly (measured 0.04ms -> 13.7ms as unique misses went 0.44x -> 1.0x
-// of the table). Double the capacity and widen the packed hash-position field.
-constexpr int32_t COMPACT_HASH_BITS = 14;
+// of the table). Double the capacity and reserve every bit below the two flag
+// bits for the packed hash-position field so speculative depth is not capped
+// by the table width.
+constexpr int32_t COMPACT_HASH_BITS = 29;
 constexpr int32_t COMPACT_HASH_MASK = (1 << COMPACT_HASH_BITS) - 1;
 constexpr int32_t COMPACT_APPROX_CLAIM_FLAG = int32_t{1} << 29;
 constexpr int32_t COMPACT_APPROX_ADMIT_FLAG = int32_t{1} << 30;
@@ -993,9 +995,12 @@ void load_cache_to_device_buffer_spec(
     tvm::ffi::TensorView miss_count_out) {
   using namespace host;
 
-  static_assert(NUM_STEPS > 1 && NUM_STEPS <= 4, "HiSparse speculative swap requires 2-4 steps.");
+  static_assert(NUM_STEPS > 1, "HiSparse speculative swap requires at least 2 steps.");
   static_assert(NUM_TOP_K >= 1024, "HiSparse speculative swap requires top_k >= 1024.");
-  static_assert(NUM_STEPS * NUM_TOP_K <= 8192, "HiSparse speculative swap supports at most 8192 occurrences.");
+  static_assert(
+      static_cast<int64_t>(NUM_STEPS) * NUM_TOP_K * SCRATCH_HASH_CAPACITY_SCALE <=
+          (int64_t{1} << COMPACT_HASH_BITS),
+      "HiSparse speculative swap occurrence count exceeds the packed hash-position field.");
 
   const int64_t bs = top_k_tokens.shape()[0];
   constexpr int64_t total_occurrences = NUM_STEPS * NUM_TOP_K;

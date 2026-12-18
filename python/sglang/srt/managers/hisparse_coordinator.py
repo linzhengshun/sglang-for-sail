@@ -178,13 +178,18 @@ class HiSparseSpecSwapManager:
             raise ValueError("HiSparse speculative swap is unsupported on XPU.")
         if coordinator.is_dsv4_hisparse:
             raise ValueError("HiSparse spec swap currently supports DSA caches only.")
-        if not 2 <= num_draft_tokens <= 4 or coordinator.top_k < 1024:
+        if num_draft_tokens < 2 or coordinator.top_k < 1024:
             raise ValueError(
-                "HiSparse spec swap requires 2-4 draft tokens and top_k >= 1024."
+                "HiSparse spec swap requires at least 2 draft tokens and top_k >= 1024."
             )
         workspace_capacity = num_draft_tokens * coordinator.top_k
-        if workspace_capacity > 8192:
-            raise ValueError("HiSparse spec swap supports at most 8192 occurrences.")
+        # hisparse_spec.cuh packs the compact hash position into
+        # COMPACT_HASH_BITS (29) bits below the two flag bits, so the doubled
+        # scratch table must fit in 2**29 entries. No tighter step cap here.
+        if workspace_capacity > (1 << 28):
+            raise ValueError(
+                "HiSparse spec swap occurrence count exceeds the packed hash-position field."
+            )
         if max_num_req_slots > coordinator.device_buffer_size:
             raise ValueError(
                 "HiSparse spec request capacity must not exceed device_buffer_size."
