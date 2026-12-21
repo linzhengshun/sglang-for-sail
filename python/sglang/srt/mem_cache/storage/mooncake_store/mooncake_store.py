@@ -760,6 +760,22 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     f"dcp{storage_config.dcp_rank}_cp{self.attn_cp_rank}"
                     + (f"_{self.pp_rank}" if self.enable_pp else "")
                 )
+            if (
+                storage_config is not None
+                and getattr(storage_config, "layer_sharded", False)
+                and getattr(storage_config, "layer_shard_size", 1) > 1
+            ):
+                # Layer-split CP workers store disjoint layer slices under the
+                # same page hash; qualify every MLA-pool key by the shard.
+                shard_suffix = (
+                    f"ls{storage_config.layer_shard_rank}_"
+                    f"{storage_config.layer_shard_size}"
+                )
+                self.mla_suffix = (
+                    f"{self.mla_suffix}_{shard_suffix}"
+                    if self.mla_suffix
+                    else shard_suffix
+                )
 
             self.storage_config = storage_config
             self.should_split_heads = storage_config.should_split_heads

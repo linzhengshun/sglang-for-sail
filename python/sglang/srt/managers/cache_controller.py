@@ -923,13 +923,22 @@ class HiCacheController:
         is_compressed_mla_model = isinstance(
             self.mem_pool_device, DeepSeekV4TokenToKVPool
         )
+        is_layer_sharded = any(
+            bool(getattr(view, "layer_shard_enabled", False))
+            for view in token_views
+        )
+        layer_shard_rank = int(getattr(anchor, "layer_shard_rank", 0))
+        layer_shard_size = int(getattr(anchor, "layer_shard_size", 1))
         is_rank_replicated = (
-            is_mla_model
-            and all(
-                isinstance(view, MLAKVView) and view.storage_rank_replicated
-                for view in token_views
+            (
+                is_mla_model
+                and all(
+                    isinstance(view, MLAKVView) and view.storage_rank_replicated
+                    for view in token_views
+                )
             )
-        ) or is_compressed_mla_model
+            or is_compressed_mla_model
+        ) and not is_layer_sharded
         # Least Common Multiple among heterogeneous tp size
         tp_lcm_size = storage_backend_extra_config.pop("tp_lcm_size", None)
         should_split_heads = False
@@ -976,6 +985,9 @@ class HiCacheController:
             enable_storage_metrics=self.enable_storage_metrics,
             is_page_first_layout=self.mem_pool_host.layout == "page_first",
             model_name=model_name,
+            layer_sharded=is_layer_sharded,
+            layer_shard_rank=layer_shard_rank,
+            layer_shard_size=layer_shard_size,
             tp_lcm_size=tp_lcm_size,
             should_split_heads=should_split_heads,
             dp_rank=dp_rank,

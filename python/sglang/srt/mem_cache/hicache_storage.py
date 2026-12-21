@@ -54,6 +54,11 @@ class HiCacheStorageConfig:
 
     # Whole-page replication can differ from the target's attention layout.
     rank_replicated: Optional[bool] = None
+    # Layer-split CP workers own disjoint layer slices of every page; each
+    # shard is written under its own shard-qualified key.
+    layer_sharded: bool = False
+    layer_shard_rank: int = 0
+    layer_shard_size: int = 1
 
     def __post_init__(self):
         if self.dcp_size < 1 or not 0 <= self.dcp_rank < self.dcp_size:
@@ -92,6 +97,10 @@ class HiCacheStorageConfig:
         """
         if self.unified_suffixes is not None and self.attn_cp_rank != 0:
             return False
+        if self.layer_sharded:
+            # Every layer-shard worker owns disjoint layers and must publish
+            # its own shard; keys carry the shard rank/size.
+            return True
         return not self.is_rank_replicated or self.tp_rank == self.dcp_rank
 
 
