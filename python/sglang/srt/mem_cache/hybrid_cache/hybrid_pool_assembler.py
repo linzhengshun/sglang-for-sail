@@ -2444,17 +2444,6 @@ class _KvStrategy(StackStrategy):
             return False
         return components == {ComponentType.FULL}
 
-def build_dsa_hisparse_hicache_group(
-    *, kvcache: Any, page_size: int, mtp_draft_device_pools: tuple[Any, ...]
-) -> HostPoolGroup:
-    config = prepare_host_pool_config(
-        root=kvcache,
-        full_layer_mapping={i: i for i in range(kvcache.layer_num)},
-        transfer_layer_id_max=kvcache.layer_num,
-        transfer_page_size=page_size,
-        packed_draft_device_pools=mtp_draft_device_pools,
-    )
-    return build_host_pool_group(config=config)
     def build_direct_linker_pool_group(self, *, kvcache, params, page_size):
         from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
             _build_kv_device_pool_group,
@@ -2520,6 +2509,19 @@ def build_dsa_hisparse_hicache_group(
             pools_desc=" + ".join(name.value.upper() for name in config.pool_names),
             device_pool_names=config.pool_names,
         )
+
+
+def build_dsa_hisparse_hicache_group(
+    *, kvcache: Any, page_size: int, mtp_draft_device_pools: tuple[Any, ...]
+) -> HostPoolGroup:
+    config = prepare_host_pool_config(
+        root=kvcache,
+        full_layer_mapping={i: i for i in range(kvcache.layer_num)},
+        transfer_layer_id_max=kvcache.layer_num,
+        transfer_page_size=page_size,
+        packed_draft_device_pools=mtp_draft_device_pools,
+    )
+    return build_host_pool_group(config=config)
 
 
 # Resolved first-to-last; _KvStrategy is the catch-all for single KV pools.

@@ -448,9 +448,15 @@ def forward_mega_moe(
 def _mega_moe_buffer(moe: DeepseekV2MoE):
     from sglang.srt.runtime_context import get_parallel
 
+    ultra_ep_manager = getattr(moe.experts, "_ultra_ep_ppu_mega_manager", None)
+    num_experts = (
+        ultra_ep_manager.num_global_physical_experts
+        if ultra_ep_manager is not None
+        else moe.experts.num_experts
+    )
     return _get_mega_moe_symm_buffer(
         get_parallel().moe_ep_group.device_group,
-        num_experts=moe.experts.num_experts,
+        num_experts=num_experts,
         num_max_tokens_per_rank=(
             envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
         ),
@@ -606,7 +612,7 @@ def _run_mega_routed(
             fuse_routes = (
                 _is_sail
                 and forward_batch is not None
-                and _mega_moe_mma_type(moe.experts) == "fp4xfp4"
+                and _mega_moe_mma_type(moe.experts) == "mxf4xmxf4"
                 and topk_config is not None
                 and moe.num_fused_shared_experts == 0
                 and not is_expert_remapping_enabled()
@@ -731,9 +737,10 @@ def run_mega_routed_experts(
 
     mma_type = _mega_moe_mma_type(experts)
     fp8_channelwise = mma_type == "fp8xfp8"
+    num_experts = experts.num_experts
     ultra_ep_manager = getattr(experts, "_ultra_ep_ppu_mega_manager", None)
     if ultra_ep_manager is not None:
-        if not _is_sail or mma_type not in ("fp8xfp8", "fp4xfp4"):
+        if not _is_sail or mma_type not in ("fp8xfp8", "mxf4xmxf4"):
             raise ValueError("UltraEP requires PPU channelwise FP8 or MXFP4 W4A4.")
         num_experts = ultra_ep_manager.num_global_physical_experts
     if fp8_channelwise:
@@ -753,7 +760,7 @@ def run_mega_routed_experts(
     if buf is None:
         buf = _get_mega_moe_symm_buffer(
             get_parallel().moe_ep_group.device_group,
-            num_experts=experts.num_experts,
+            num_experts=num_experts,
             num_max_tokens_per_rank=num_max_tokens_per_rank,
             num_topk=top_k,
             hidden=hidden_size,

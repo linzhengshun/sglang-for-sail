@@ -1118,7 +1118,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                     from sglang.srt.layers.moe.ultra_ep_ppu import mega_moe_runtime
 
                     if mega_moe_runtime.is_enabled():
-                        if mma_type != "fp4xfp4":
+                        if mma_type != "mxf4xmxf4":
                             raise ValueError("MXFP4 UltraEP requires W4A4 MegaMoE.")
                         mega_moe_runtime.register_physical_weights(layer)
                     torch.cuda.empty_cache()
