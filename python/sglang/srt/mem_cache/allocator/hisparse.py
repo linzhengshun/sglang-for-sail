@@ -127,6 +127,7 @@ class HiSparseTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         token_capacity: int,
         sliding_window_size: int | None,
         chunk_size: int | None,
+        **kwargs,
     ) -> int | None:
         # The caller's capacity is the device working-set pool, which only holds
         # top-k slices. A prompt lives in the host-backed logical space, so bound
@@ -138,6 +139,7 @@ class HiSparseTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             token_capacity=self._size_full,
             sliding_window_size=sliding_window_size,
             chunk_size=chunk_size,
+            **kwargs,
         )
 
     def get_kvcache(self):
