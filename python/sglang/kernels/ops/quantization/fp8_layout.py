@@ -14,8 +14,8 @@ def _quantize_fp8_row(values):
 
 @triton.jit
 def _per_row_quant_fp8_strided_kernel(
-    x, q, scales, rows: tl.constexpr, columns: tl.constexpr,
-    stride_head: tl.constexpr, stride_row: tl.constexpr, block: tl.constexpr,
+    x, q, scales, rows, columns,
+    stride_head, stride_row, block: tl.constexpr,
 ):
     index = tl.program_id(0)
     head = index // rows
@@ -30,8 +30,8 @@ def _per_row_quant_fp8_strided_kernel(
 
 @triton.jit
 def _per_token_quant_fp8_head_major(
-    x, q, scales, columns: tl.constexpr, width: tl.constexpr,
-    stride_head: tl.constexpr, stride_row: tl.constexpr, block: tl.constexpr,
+    x, q, scales, columns, width,
+    stride_head, stride_row, block: tl.constexpr,
 ):
     row = tl.program_id(0)
     cols = tl.arange(0, block)
