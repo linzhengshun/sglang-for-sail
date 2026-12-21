@@ -2426,6 +2426,14 @@ def _execute_server_warmup(server_args: ServerArgs):
     else:
         request_name = "/encode"
     max_new_tokens = 8 if model_info["is_generation"] else 1
+    if (
+        model_info["is_generation"]
+        and get_parallel().enable_dsa_cache_layer_split
+        and get_disagg().disaggregation_mode == "null"
+    ):
+        # Layer-split standalone workers are prefill-only: the decode path has
+        # no layer broadcast, so the warmup must finish inside the extend step.
+        max_new_tokens = 1
     json_data = {
         "sampling_params": {
             "temperature": 0,

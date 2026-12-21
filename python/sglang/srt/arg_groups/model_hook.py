@@ -389,21 +389,21 @@ def handle_model_specific_adjustments(server_args: Any):
                 assert cfg.disaggregation_mode != "decode", (
                     "CP is only supported for prefill when PD disaggregation, please remove --enable-prefill-cp."
                 )
+            # Layer split keeps only the CP-rank-owned layers in the local
+            # pool and broadcasts every other layer on demand, so it cannot
+            # serve ordinary decode batches (they read whole-layer KV without
+            # a broadcast). A standalone worker (disaggregation_mode "null")
+            # runs the same prefill-CP extend path as a PD prefill worker and
+            # is therefore admitted for prefill-only serving.
             if (
                 cfg.enable_dsa_cache_layer_split
-                and cfg.disaggregation_mode != "prefill"
+                and cfg.disaggregation_mode == "decode"
             ):
-                if cfg.disaggregation_mode == "decode":
-                    raise ValueError(
-                        "--enable-dsa-cache-layer-split is not supported on "
-                        "decode workers. This flag is a prefill-CP "
-                        "optimization; decode receives full cache shards "
-                        "through PD transfer."
-                    )
                 raise ValueError(
-                    "--enable-dsa-cache-layer-split is only supported on PD "
-                    "prefill workers. Non-PD workers also run decode and "
-                    "require ordinary local decode cache semantics."
+                    "--enable-dsa-cache-layer-split is not supported on "
+                    "decode workers. This flag is a prefill-CP "
+                    "optimization; decode receives full cache shards "
+                    "through PD transfer."
                 )
             if cfg.enable_dsa_cache_layer_split and (
                 not cfg.enable_prefill_cp or cfg.cp_strategy != "interleave"
@@ -413,10 +413,14 @@ def handle_model_specific_adjustments(server_args: Any):
                     "--enable-prefill-cp and --cp-strategy interleave."
                 )
             # Layer split relies on the mooncake all-CP-rank KV/indexer
-            # transfer path. mori/nixl support is a temporary limitation
-            # and will be added later by the community.
+            # transfer path when it runs as a PD prefill worker. Standalone
+            # prefill-only workers serve no KV transfer, so the backend
+            # requirement does not apply to them. mori/nixl support for PD
+            # prefill is a temporary limitation and will be added later by
+            # the community.
             if (
                 cfg.enable_dsa_cache_layer_split
+                and cfg.disaggregation_mode == "prefill"
                 and cfg.disaggregation_transfer_backend != "mooncake"
             ):
                 raise ValueError(
@@ -425,6 +429,16 @@ def handle_model_specific_adjustments(server_args: Any):
                     f"Got --disaggregation-transfer-backend "
                     f"{cfg.disaggregation_transfer_backend!r}. mori/nixl "
                     "support will be added later by the community."
+                )
+            if (
+                cfg.enable_dsa_cache_layer_split
+                and cfg.disaggregation_mode == "null"
+            ):
+                logger.warning(
+                    "DSA cache layer split is enabled on a standalone "
+                    "prefill-only worker: decode batches are rejected and "
+                    "requests must finish in the prefill step "
+                    "(e.g. max_new_tokens=1)."
                 )
             if cfg.enable_dsa_cache_layer_split and cfg.pp_size > 1:
                 raise ValueError(
