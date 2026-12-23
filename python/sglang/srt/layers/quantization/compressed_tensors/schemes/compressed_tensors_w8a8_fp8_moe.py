@@ -28,7 +28,7 @@ from sglang.srt.layers.quantization.utils import (
     swap_w13_to_w31,
 )
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.runtime_context import get_exec, process_model_config
+from sglang.srt.runtime_context import get_exec, get_platform, process_model_config
 from sglang.srt.utils import get_bool_env_var, is_hip, is_sail
 
 if TYPE_CHECKING:
@@ -65,11 +65,14 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
             self.weight_quant.strategy == QuantizationStrategy.CHANNEL
             and self.input_quant.strategy == QuantizationStrategy.TOKEN
         )
-        if self.use_ppu_mega_moe and (not per_channel or not input_quant.dynamic):
-            raise ValueError(
-                "PPU FP8 MegaMoE requires channelwise weights and dynamic "
-                "per-token activation quantization."
-            )
+        if self.use_ppu_mega_moe:
+            if get_platform().device_sm != 89:
+                raise ValueError("PPU FP8 MegaMoE requires SM89.")
+            if not per_channel or not input_quant.dynamic:
+                raise ValueError(
+                    "PPU FP8 MegaMoE requires channelwise weights and dynamic "
+                    "per-token activation quantization."
+                )
         if not (per_tensor or per_channel):
             assert self.weight_quant.strategy == QuantizationStrategy.BLOCK
             self.weight_block_size = self.weight_quant.block_structure
@@ -86,15 +89,6 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
             )
 
         if self.use_ppu_mega_moe:
-            architectures = process_model_config().hf_config.architectures
-            if architectures[0] not in (
-                "MiniMaxM3SparseForCausalLM",
-                "MiniMaxM3SparseForConditionalGeneration",
-            ):
-                raise ValueError(
-                    "PPU compressed-tensors FP8 MegaMoE currently supports only "
-                    "MiniMax M3 architectures with no ordinary-runner fallback."
-                )
             offload = get_exec().offload
             if offload.cpu_offload_gb > 0 or offload.offload_group_size > 0:
                 raise ValueError(
@@ -139,10 +133,14 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
         if self.use_ppu_mega_moe:
             from sglang.srt.layers.moe.mega_moe import check_mega_moe_shapes
 
-            if extra_weight_attrs.get("with_bias", False):
+            if extra_weight_attrs.get("with_bias", False) or getattr(
+                layer, "with_bias", False
+            ):
                 raise ValueError("PPU FP8 MegaMoE does not support expert bias.")
             if layer.num_fused_shared_experts:
                 raise ValueError("PPU FP8 MegaMoE requires separate shared experts.")
+            if getattr(layer, "moe_tp_size", 1) != 1:
+                raise ValueError("PPU FP8 MegaMoE requires unsharded expert matrices.")
             check_mega_moe_shapes(
                 hidden=hidden_size,
                 intermediate=intermediate_size_per_partition,
@@ -415,24 +413,15 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
     def _prepare_ppu_mega_moe_weights(self, layer: torch.nn.Module) -> None:
         if layer._mega_moe_weights_built:
             return
-        from deep_gemm import transform_weights_for_fp8_mega_moe
+        from sglang.srt.layers.moe.mega_moe import pack_ppu_fp8_mega_moe_weights
 
         # Checkpoint rows are [gate; up]. DeepGEMM interleaves both E4M3
         # rows and their FP32 channel scales in groups of eight, without
         # requantization. Keep the registered parameters as the owning storage
         # so EPLB moves the same tensors that the kernel consumes.
-        l1, l2 = transform_weights_for_fp8_mega_moe(
-            (layer.w13_weight.data, layer.w13_weight_scale.data),
-            (layer.w2_weight.data, layer.w2_weight_scale.data),
-            quantization="channelwise",
+        pack_ppu_fp8_mega_moe_weights(
+            layer, quantization="channelwise", scale_suffix="weight_scale"
         )
-        layer.w13_weight.data = l1[0]
-        layer.w13_weight_scale.data = l1[1]
-        layer.w2_weight.data = l2[0]
-        layer.w2_weight_scale.data = l2[1]
-        layer.mega_l1_weights = l1
-        layer.mega_l2_weights = l2
-        layer._mega_moe_weights_built = True
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
@@ -442,6 +431,7 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
             if (
                 not moe_runner_config.is_gated
                 or moe_runner_config.apply_router_weight_on_input
+                or getattr(moe_runner_config, "no_combine", False)
             ):
                 raise ValueError(
                     "PPU FP8 MegaMoE requires gated experts and router weights "
@@ -502,6 +492,8 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
                 "PPU FP8 MegaMoE weights must run through the model's MegaMoE "
                 "forward path; the ordinary MoE runner cannot consume this layout."
             )
+
+        x = dispatch_output.hidden_states
 
         moe_runner_config = self.moe_runner_config
 

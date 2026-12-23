@@ -120,9 +120,72 @@ def mega_moe_needs_token_budget(
     return model_arch in MEGA_MOE_NO_FALLBACK_ARCHS or nvfp4_experts
 
 
+def _ppu_blockwise_fp8_routed_experts(hf_quant_config: dict) -> bool:
+    block = hf_quant_config.get("weight_block_size")
+    return (
+        hf_quant_config.get("quant_method") == "fp8"
+        and isinstance(block, (list, tuple))
+        and len(block) == 2
+    )
+
+
+def _ppu_channelwise_fp8_routed_experts(hf_quant_config: dict) -> bool:
+    if hf_quant_config.get("quant_method") != "compressed-tensors":
+        return False
+
+    # Resolve the same expert projection targets and ignore rules used while
+    # constructing FusedMoE, rather than accepting a dense-only FP8 group.
+    from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+    from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
+        CompressedTensorsConfig,
+    )
+
+    quant_config = CompressedTensorsConfig.from_config(hf_quant_config)
+    quant_config._add_fused_moe_to_target_scheme_map()
+    projection = object.__new__(FusedMoE)
+    for prefix in (
+        "model.layers.0.mlp.experts.0.",
+        "model.language_model.layers.0.mlp.experts.0.",
+    ):
+        try:
+            schemes = [
+                quant_config.get_scheme_dict(projection, prefix + name)
+                for name in ("gate_proj", "up_proj", "down_proj")
+            ]
+        except ValueError:
+            continue
+        if any(scheme is None for scheme in schemes) or any(
+            scheme != schemes[0] for scheme in schemes[1:]
+        ):
+            continue
+        weights = schemes[0].get("weights")
+        activations = schemes[0].get("input_activations")
+        if (
+            weights is not None
+            and weights.strategy == "channel"
+            and weights.type == "float"
+            and weights.num_bits == 8
+            and activations is not None
+            and activations.strategy == "token"
+            and activations.type == "float"
+            and activations.num_bits == 8
+            and activations.dynamic is True
+        ):
+            return True
+    return False
+
+
 def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
     # Runs after speculative resolution so the decode / verify bound is final.
     cfg = resolving_view(server_args)
+    from sglang.srt.layers.moe.ultra_ep_ppu import mega_moe_runtime
+
+    mega_moe_runtime.redundant_per_rank()
+    ultra_ep_enabled = mega_moe_runtime.is_enabled()
+    if ultra_ep_enabled and cfg.moe_a2a_backend != "megamoe":
+        raise ValueError("UltraEP MegaMoE requires --moe-a2a-backend megamoe.")
+    if ultra_ep_enabled and cfg.encoder_only:
+        raise ValueError("UltraEP MegaMoE does not support encoder-only models.")
     if cfg.moe_a2a_backend != "megamoe" or cfg.encoder_only:
         return
     validate_flydsl_decode_capacity(server_args)
@@ -140,6 +203,8 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
             "original INT8 checkpoint."
         )
     if remote_instance:
+        if ultra_ep_enabled:
+            raise ValueError("UltraEP MegaMoE does not support instance connectors.")
         return
     model_config = model_config_of(server_args)
     model_arch = model_config.hf_config.architectures[0]
@@ -163,6 +228,19 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
 
         require_sm80_int8_mega_moe_apis()
 
+    is_ppu_sm89 = platform.is_ppu and platform.device_sm == 89
+    channelwise_fp8 = is_ppu_sm89 and _ppu_channelwise_fp8_routed_experts(
+        model_config.hf_quant_config
+    )
+    blockwise_fp8 = is_ppu_sm89 and _ppu_blockwise_fp8_routed_experts(
+        model_config.hf_quant_config
+    )
+    _validate_ppu_ultra_ep(
+        cfg,
+        model_config.hf_quant_config,
+        channelwise_fp8=channelwise_fp8,
+        blockwise_fp8=blockwise_fp8,
+    )
     qwen_interleave = (
         model_arch == "Qwen4ExpForConditionalGeneration"
         and cfg.enable_prefill_cp
@@ -172,7 +250,72 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
         model_arch, model_config.hf_quant_config, cfg.quantization
     ):
         validate_mega_moe_token_budget(
-            server_args, model_arch, require_eager_decode_bound=sm80_int8
+            server_args,
+            model_arch,
+            require_eager_decode_bound=sm80_int8,
+            ppu_channelwise_fp8=channelwise_fp8 or blockwise_fp8,
+        )
+
+
+def _validate_ppu_ultra_ep(
+    cfg,
+    hf_quant_config: dict,
+    *,
+    channelwise_fp8: bool = False,
+    blockwise_fp8: bool = False,
+) -> None:
+    from sglang.srt.layers.moe.ultra_ep_ppu import mega_moe_runtime
+
+    if not mega_moe_runtime.is_enabled():
+        return
+    platform = get_platform()
+    if not platform.is_ppu or platform.device_sm != 89:
+        raise ValueError("UltraEP MegaMoE requires PPU SM89.")
+    if (
+        cfg.disaggregation_mode not in ("null", "prefill")
+        or cfg.tp_size <= 1
+        or not (cfg.tp_size == cfg.ep_size == cfg.attn_cp_size)
+        or cfg.pp_size != 1
+        or not cfg.enable_prefill_cp
+        or cfg.cp_strategy != "interleave"
+    ):
+        raise ValueError(
+            "UltraEP MegaMoE requires standalone or PD-prefill interleave CP "
+            "with tp_size == ep_size == attn_cp_size > 1 and pp_size == 1."
+        )
+    if not cfg.disable_overlap_schedule:
+        raise ValueError("UltraEP MegaMoE requires --disable-overlap-schedule.")
+    quant_method = hf_quant_config.get("quant_method")
+    if (
+        not (channelwise_fp8 or blockwise_fp8 or quant_method == "mxfp4")
+        or not cfg.disable_shared_experts_fusion
+        or cfg.enforce_shared_experts_fusion
+    ):
+        raise ValueError(
+            "UltraEP MegaMoE requires FP8 or MXFP4 experts and "
+            "--disable-shared-experts-fusion."
+        )
+    if (
+        cfg.enable_eplb
+        or cfg.enable_eplb_async
+        or cfg.enable_waterfill
+        or cfg.ep_num_redundant_experts
+        or cfg.ep_dispatch_algorithm is not None
+        or cfg.init_expert_location != "trivial"
+        or cfg.expert_distribution_recorder_mode is not None
+    ):
+        raise ValueError("UltraEP MegaMoE must be the only expert placement owner.")
+
+    from sglang.srt.model_executor.cuda_graph_config import Backend
+
+    graph = cfg.cuda_graph_config
+    if (
+        graph is None
+        or graph.prefill.backend != Backend.DISABLED
+        or graph.decode.backend != Backend.DISABLED
+    ):
+        raise ValueError(
+            "UltraEP MegaMoE requires eager execution; use --disable-cuda-graph."
         )
 
 
@@ -248,6 +391,7 @@ def validate_mega_moe_token_budget(
     model_label: str,
     *,
     require_eager_decode_bound: bool = False,
+    ppu_channelwise_fp8: bool = False,
 ) -> None:
     cfg = resolving_view(server_args)
     if cfg.moe_a2a_backend != "megamoe":
@@ -261,13 +405,16 @@ def validate_mega_moe_token_budget(
     minimax = model_label in _MINIMAX_M3_ARCHS
     if cfg.disaggregation_mode != "prefill":
         decode_tokens = mega_moe_decode_tokens_per_rank(cfg)
-        if (minimax or require_eager_decode_bound) and cfg.max_running_requests is None:
+        if (
+            minimax or require_eager_decode_bound or ppu_channelwise_fp8
+        ) and cfg.max_running_requests is None:
             raise ValueError(
                 f"{model_label} MegaMoE needs --max-running-requests to bound eager decode / verify rows."
             )
         if (
             minimax
             or require_eager_decode_bound
+            or ppu_channelwise_fp8
             or model_label == "KimiK31ForConditionalGeneration"
         ) and cfg.max_running_requests is not None:
             eager_requests = ceil_align(
@@ -318,7 +465,7 @@ def validate_mega_moe_token_budget(
     from sglang.srt.configs.model_config import KIMI_K3_ARCHS
 
     kimi = model_label in KIMI_K3_ARCHS
-    if kimi or minimax or require_eager_decode_bound:
+    if kimi or minimax or require_eager_decode_bound or ppu_channelwise_fp8:
         prefill_tokens = max(prefill_tokens, getattr(cfg, "max_prefill_tokens", 0) or 0)
         graph = cfg.cuda_graph_config.prefill if cfg.cuda_graph_config else None
         if graph is not None and graph.backend != "disabled":
