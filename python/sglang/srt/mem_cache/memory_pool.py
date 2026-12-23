@@ -4502,6 +4502,10 @@ class HybridLinearKVPool(KVCache):
         return getattr(self.full_kv_pool, "quant_block_size", None)
 
     @property
+    def use_fp4_indexer(self) -> bool:
+        return bool(getattr(self.full_kv_pool, "use_fp4_indexer", False))
+
+    @property
     def index_kpool(self) -> int:
         return getattr(self.full_kv_pool, "index_kpool", 1)
 
@@ -5583,7 +5587,11 @@ class DSATokenToKVPool(MLATokenToKVPool):
                 is_fp4_indexer_cache_enabled,
             )
 
-            return index_kpool == 1 and is_fp4_indexer_cache_enabled()
+            return is_fp4_indexer_cache_enabled()
+        if index_kpool != 1:
+            # The native non-SAIL KPool implementation has no packed-FP4 Q/K
+            # writer/reader pair; never allocate a layout its indexer cannot use.
+            return False
         return (
             get_exec().kernel.enable_fp4_indexer
             or get_exec().kernel.enable_dsa_fp4_indexer
@@ -5645,8 +5653,6 @@ class DSATokenToKVPool(MLATokenToKVPool):
         # self.index_k_scale_dtype = torch.float32
         self.index_head_dim = index_head_dim
         self.use_fp4_indexer = use_fp4_indexer
-        if self.use_fp4_indexer and index_kpool != 1:
-            raise ValueError("FP4 indexer does not yet support pooled index keys.")
         self.index_bytes_per_token = self.index_bytes_per_token_for(
             index_head_dim, self.use_fp4_indexer, self.use_bf16_indexer
         )
@@ -5659,7 +5665,6 @@ class DSATokenToKVPool(MLATokenToKVPool):
         self.index_page_size = self.page_size // index_kpool
         if dcp_replicated:
             self.index_page_size //= get_parallel().attn_dcp_size
-        self.use_fp4_indexer = use_fp4_indexer
         if index_buf_size is None:
             dcp_size = get_parallel().attn_dcp_size
             index_buf_size = (

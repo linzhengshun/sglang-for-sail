@@ -840,6 +840,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # avoiding an expensive FP8-to-bf16 dequantization.
         if _use_aiter and _is_gfx95_supported and isinstance(x, tuple) and len(x) == 3:
             x = x[2]
+        method = getattr(self.weights_proj, "quant_method", None)
+        if getattr(method, "channelwise_ppu_fp8", False):
+            return method.apply(self.weights_proj, x)
         if _is_cuda:
             if self.bf16_head_gate:
                 return torch.mm(x, self.weights_proj.weight.t())
@@ -1679,7 +1682,16 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         else:
             return self._fused_q_quant(q, weights_raw, positions)
         return quantize(
-            q.contiguous(), weights_raw, scale, self._indexer_cos_sin_cache, positions
+            q.contiguous(),
+            weights_raw,
+            scale,
+            self._indexer_cos_sin_cache,
+            positions,
+            **(
+                {"weights_dtype": torch.bfloat16}
+                if self.use_fp4 and is_sail()
+                else {}
+            ),
         )
 
     def _fused_q_prepare_and_store(
@@ -2496,9 +2508,16 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 layer_id, metadata, block_tables, indexer_seq_lens_cpu
             )
         else:
-            k_fp8, k_scale = get_token_to_kv_pool().get_index_k_scale_buffer(
+            token_to_kv_pool = get_token_to_kv_pool()
+            seq_len_tensor = metadata.get_indexer_seq_len()
+            prepare_broadcast = getattr(
+                token_to_kv_pool, "prepare_layer_split_broadcast", None
+            )
+            if prepare_broadcast is not None:
+                prepare_broadcast(forward_batch, block_tables, seq_len_tensor)
+            k_fp8, k_scale = token_to_kv_pool.get_index_k_scale_buffer(
                 layer_id,
-                metadata.get_indexer_seq_len(),
+                seq_len_tensor,
                 block_tables,
                 seq_len_sum,
                 max_seq_len,
