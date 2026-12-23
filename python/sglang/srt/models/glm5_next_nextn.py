@@ -24,6 +24,12 @@ logger = logging.getLogger(__name__)
 
 
 class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
+    def set_lm_head_from_target(self, lm_head):
+        if getattr(
+            getattr(lm_head, "quant_method", None), "channelwise_ppu_fp8", False
+        ):
+            self.lm_head = lm_head
+
     packed_modules_mapping = {
         **DeepseekV3ForCausalLMNextN.packed_modules_mapping,
         "fused_qkv_a_proj_with_mqa": ["q_a_proj", "kv_a_proj_with_mqa"],
@@ -167,6 +173,11 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
             quant_config=quant_config,
             prefix=prefix,
         )
+        from sglang.srt.layers.quantization.ppu_dense_fp8 import (
+            maybe_enable_ppu_dense_fp8,
+        )
+
+        maybe_enable_ppu_dense_fp8(self, glm5_next=True, include_eh_proj=True)
 
     def load_weights(self, weights):
         if not hasattr(self, "fuse_qkv_a_proj"):

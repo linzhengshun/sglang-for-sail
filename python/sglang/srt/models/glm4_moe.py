@@ -1301,6 +1301,14 @@ class GlmMoeDsaForCausalLM(DeepseekV2ForCausalLM):
             return "PPU SM80 INT8 MegaMoE requires separate shared experts."
         return super().shared_experts_fusion_disable_reason(hf_config, quant_config)
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        from sglang.srt.layers.quantization.ppu_dense_fp8 import (
+            maybe_enable_ppu_dense_fp8,
+        )
+
+        maybe_enable_ppu_dense_fp8(self)
+
     fused_shared_experts_architecture = "GlmMoeDsaForCausalLM"
     # Mapping from fused module names to their component weight names.
     # Required for quantization configs to correctly identify
@@ -1323,11 +1331,21 @@ class GlmMoeDsaForCausalLM(DeepseekV2ForCausalLM):
 
 
 class GlmMoeDsaForCausalLMNextN(DeepseekV3ForCausalLMNextN):
+    def set_lm_head_from_target(self, lm_head):
+        self.lm_head = lm_head
+
     packed_modules_mapping = {
         "fused_qkv_a_proj_with_mqa": ["q_a_proj", "kv_a_proj_with_mqa"],
         "gate_up_proj": ["gate_proj", "up_proj"],
     }
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        from sglang.srt.layers.quantization.ppu_dense_fp8 import (
+            maybe_enable_ppu_dense_fp8,
+        )
+
+        maybe_enable_ppu_dense_fp8(self)
     # ModelConfig rewrites a GLM draft's architecture to this class's own name,
     # so the inherited DeepSeek name would never match what the gate compares.
     fused_shared_experts_architecture = "GlmMoeDsaForCausalLMNextN"

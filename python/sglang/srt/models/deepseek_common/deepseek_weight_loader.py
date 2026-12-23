@@ -74,6 +74,7 @@ from sglang.srt.models.deepseek_common.utils import (
     is_wint4afp8_or_wint4a16_config,
 )
 from sglang.srt.models.utils import bind_or_assign
+from sglang.srt.runtime_context import get_lora, get_parallel
 from sglang.srt.utils import is_sail, log_info_on_rank0
 
 if _use_aiter_gfx95:
@@ -950,6 +951,52 @@ class DeepseekV2WeightLoaderMixin:
                 )
                 self_attn.w_vc = bind_or_assign(self_attn.w_vc, w_vc.contiguous())
                 self_attn.use_deep_gemm_bmm = True
+
+            # Build per-channel FP8 derived weights from the post-load BF16 tensors.
+            # Serialized FP8 dequantized above is therefore requantized here, matching
+            # the existing GLM-5.2 path rather than preserving its original scales.
+            if (
+                _is_sail
+                and envs.SGLANG_PPU_DENSE_GEMM_MODE.get() == "w8a8"
+                and not get_parallel().dcp_enabled
+                # Prefill CP keeps full-head weights. CP decode attention-TP
+                # temporarily shards w_kc/w_vc, but cannot shard these FP8 tuples.
+                and not (
+                    get_parallel().enable_cp_decode_attn_tp
+                    and get_parallel().attn_cp_size > 1
+                )
+                and not (get_lora().enable_lora or get_lora().lora_paths)
+                and not getattr(self_attn.kv_b_proj, "set_lora", False)
+                and not use_deep_gemm_bmm
+                and self_attn.w_kc.dtype == torch.bfloat16
+                and self_attn.w_vc.dtype == torch.bfloat16
+            ):
+                from sglang.kernels.ops.quantization.fp8_kernel import (
+                    sglang_per_token_quant_fp8,
+                )
+
+                for name, weight in (
+                    ("_ppu_fp8_kc", self_attn.w_kc),
+                    ("_ppu_fp8_vc", self_attn.w_vc),
+                ):
+                    rhs = weight.transpose(1, 2).contiguous()
+                    heads, n, k = rhs.shape
+                    if heads != self_attn.num_local_heads:
+                        raise ValueError(
+                            "PPU absorbed BMM weights must match local heads"
+                        )
+                    packed, scale = sglang_per_token_quant_fp8(
+                        rhs.view(heads * n, k), dtype=torch.float8_e4m3fn
+                    )
+                    previous = getattr(self_attn, name, (None, None))
+                    setattr(
+                        self_attn,
+                        name,
+                        (
+                            bind_or_assign(previous[0], packed.view(heads, n, k)),
+                            bind_or_assign(previous[1], scale.view(heads, n, 1)),
+                        ),
+                    )
 
     @classmethod
     def generate_weight_name_filter(cls, logical_experts_map: Dict[int, List[int]]):

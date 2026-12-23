@@ -371,14 +371,21 @@ class Glm5NextLinearAttention(nn.Module):
             return False
         if quant_config is None:
             return True
-        if quant_config.get_name() not in {
+        quant_name = quant_config.get_name()
+        ppu_online_fp8 = (
+            get_platform().is_ppu
+            and envs.SGLANG_PPU_DENSE_GEMM_MODE.get() == "w8a8"
+        )
+        if quant_name not in {
             "fp8",
             "mxfp8",
             "modelopt_fp8",
             "modelopt_fp4",
             "modelopt_mixed",
             "quark",
-        }:
+        } and not (
+            ppu_online_fp8 and quant_name in {"compressed_tensors", "mxfp4"}
+        ):
             return False
 
         source_projs = [
@@ -424,12 +431,20 @@ class Glm5NextLinearAttention(nn.Module):
         projection_size = self.head_dim * self.num_heads
         self.conv_size = config.linear_attn_config["short_conv_kernel_size"]
 
-        self.do_fuse_qkvbfg = self._can_fuse_proj(
-            quant_config, prefix, "fused_qkvbfg_a_proj", "fused_fg_b_proj"
+        ppu_bfg_only = (
+            get_platform().is_ppu
+            and envs.SGLANG_PPU_DENSE_GEMM_MODE.get() == "w8a8"
+            and quant_config is not None
+            and quant_config.get_name() in {"compressed_tensors", "mxfp4"}
+        )
+        fg_b_fusion = () if ppu_bfg_only else ("fused_fg_b_proj",)
+        self.do_fuse_qkvbfg = not ppu_bfg_only and self._can_fuse_proj(
+            quant_config, prefix, "fused_qkvbfg_a_proj", *fg_b_fusion
         )
         self.fuse_bfg = not self.do_fuse_qkvbfg and self._can_fuse_proj(
-            quant_config, prefix, "fused_bfg_a_proj", "fused_fg_b_proj"
+            quant_config, prefix, "fused_bfg_a_proj", *fg_b_fusion
         )
+        self.ppu_separate_fg_b = ppu_bfg_only and self.fuse_bfg
         if self.do_fuse_qkvbfg:
             self.qkvb_sizes = [
                 projection_size,
@@ -481,13 +496,31 @@ class Glm5NextLinearAttention(nn.Module):
                     parallel_group=head_parallel_group,
                 )
                 self.bfg_split_sizes = [self.local_num_heads, 2 * self.head_dim]
-                self.fused_fg_b_proj = ColumnParallelBatchedLinear(
-                    2,
-                    self.head_dim,
-                    projection_size,
-                    dtype=self.fused_bfg_a_proj.params_dtype,
-                    parallel_group=head_parallel_group,
-                )
+                if self.ppu_separate_fg_b:
+                    self.f_b_proj = ColumnParallelLinear(
+                        self.head_dim,
+                        projection_size,
+                        bias=False,
+                        quant_config=quant_config,
+                        prefix=f"{prefix}.f_b_proj",
+                        parallel_group=head_parallel_group,
+                    )
+                    self.g_b_proj = ColumnParallelLinear(
+                        self.head_dim,
+                        projection_size,
+                        bias=False,
+                        quant_config=quant_config,
+                        prefix=f"{prefix}.g_b_proj",
+                        parallel_group=head_parallel_group,
+                    )
+                else:
+                    self.fused_fg_b_proj = ColumnParallelBatchedLinear(
+                        2,
+                        self.head_dim,
+                        projection_size,
+                        dtype=self.fused_bfg_a_proj.params_dtype,
+                        parallel_group=head_parallel_group,
+                    )
             else:
                 self.f_a_proj = ReplicatedLinear(
                     self.hidden_size,
@@ -657,18 +690,48 @@ class Glm5NextLinearAttention(nn.Module):
         )
 
     def forward_qkvbfg(self, hidden_states: torch.Tensor, forward_batch: ForwardBatch):
-        qkv, _ = self.qkv_proj(hidden_states)
+        shared_input = hidden_states
+        projection_methods = (
+            (self.qkv_proj.quant_method, self.fused_bfg_a_proj.quant_method)
+            if self.fuse_bfg
+            else (
+                self.qkv_proj.quant_method,
+                self.b_proj.quant_method,
+                self.f_a_proj.quant_method,
+                self.g_a_proj.quant_method,
+            )
+        )
+        if all(
+            getattr(method, "channelwise_ppu_fp8", False)
+            for method in projection_methods
+        ):
+            from sglang.kernels.ops.quantization.fp8_kernel import (
+                sglang_per_token_quant_fp8,
+            )
+
+            shared_input = sglang_per_token_quant_fp8(
+                hidden_states.reshape(-1, hidden_states.shape[-1]).contiguous()
+            )
+
+        qkv, _ = self.qkv_proj(shared_input)
 
         if self.fuse_bfg:
-            fused_states = self.fused_bfg_a_proj(hidden_states)
+            fused_states = self.fused_bfg_a_proj(shared_input)
             beta, fg_a_states = torch.split(fused_states, self.bfg_split_sizes, dim=-1)
-            forget_gate, g_proj_states = self.fused_fg_b_proj(
-                fg_a_states.view(-1, 2, self.head_dim).transpose(0, 1)
-            )
+            if self.ppu_separate_fg_b:
+                f_a_states, g_a_states = torch.split(
+                    fg_a_states, self.head_dim, dim=-1
+                )
+                forget_gate = self.f_b_proj(f_a_states)[0]
+                g_proj_states = self.g_b_proj(g_a_states)[0]
+            else:
+                forget_gate, g_proj_states = self.fused_fg_b_proj(
+                    fg_a_states.view(-1, 2, self.head_dim).transpose(0, 1)
+                )
         else:
-            beta = self.b_proj(hidden_states)[0]
-            forget_gate = self.f_b_proj(self.f_a_proj(hidden_states)[0])[0]
-            g_proj_states = self.g_b_proj(self.g_a_proj(hidden_states)[0])[0]
+            beta = self.b_proj(shared_input)[0]
+            forget_gate = self.f_b_proj(self.f_a_proj(shared_input)[0])[0]
+            g_proj_states = self.g_b_proj(self.g_a_proj(shared_input)[0])[0]
 
         return (
             qkv,
@@ -1464,6 +1527,11 @@ class Glm5NextForConditionalGeneration(nn.Module):
         self.is_mrope_enabled = not self.encoder_only and "mrope_section" in (
             self.config.rope_scaling or {}
         )
+        from sglang.srt.layers.quantization.ppu_dense_fp8 import (
+            maybe_enable_ppu_dense_fp8,
+        )
+
+        maybe_enable_ppu_dense_fp8(self, glm5_next=True)
 
     def get_input_embeddings(self) -> nn.Embedding:
         if self.model is None:
