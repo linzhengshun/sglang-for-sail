@@ -63,7 +63,10 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
     is_fp8_fnuz,
     saturate_to_fp8_range,
 )
-from sglang.srt.configs.mamba_utils import BaseLinearStateParams
+from sglang.srt.configs.mamba_utils import (
+    BaseLinearStateParams,
+    ppu_kda_replayssm_native_enabled,
+)
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
@@ -556,6 +559,10 @@ class MambaPool:
         replayssm_rawv: Optional[torch.Tensor] = None
         replayssm_rawk: Optional[torch.Tensor] = None
         replayssm_beta: Optional[torch.Tensor] = None
+        # External FlashKDA uses FP32 correction records instead of raw inputs.
+        replayssm_correction: Optional[torch.Tensor] = None
+        replayssm_normkey: Optional[torch.Tensor] = None
+        replayssm_decay: Optional[torch.Tensor] = None
 
         def at_layer_idx(self, layer: int):
             kwargs = {}
@@ -699,6 +706,17 @@ class MambaPool:
         )
         _replayssm_on = enable_linear_replayssm or enable_linear_replayssm_spec
         self.replayssm_request_ring = False
+        replayssm_ppu_native = bool(
+            enable_linear_replayssm_spec
+            and ppu_kda_replayssm_native_enabled(cache_params)
+        )
+        flashkda_layout = None
+        if enable_linear_replayssm_spec and not replayssm_ppu_native:
+            from sglang.srt.configs.mamba_utils import ppu_flashkda_replayssm_layout
+
+            flashkda_layout = ppu_flashkda_replayssm_layout(
+                cache_params, linear_replayssm_cache_len
+            )
 
         # for disagg with nvlink
         self.enable_custom_mem_pool, self.custom_mem_pool, _ = (
@@ -782,7 +800,35 @@ class MambaPool:
             # (--enable-linear-replayssm-spec) shares this allocation.
             replayssm_d = replayssm_k = replayssm_g = None
             replayssm_rawv = replayssm_rawk = replayssm_beta = None
-            if _replayssm_on:
+            replayssm_correction = replayssm_normkey = replayssm_decay = None
+            compact_record_len = None
+            compact_shape = None
+            compact_label = None
+            if replayssm_ppu_native:
+                hv, v_dim, _ = temporal_state_shape
+                compact_record_len = linear_replayssm_cache_len
+                compact_shape = (num_mamba_layers, size + 1, hv, compact_record_len, v_dim)
+                compact_label = "Native PPU KDA"
+            elif flashkda_layout is not None:
+                compact_record_len = flashkda_layout.record_len
+                compact_shape = flashkda_layout.tensor_shape(num_mamba_layers, size + 1)
+                compact_label = "FlashKDA"
+            if compact_record_len is not None:
+                record_len = compact_record_len
+                if not (
+                    speculative_num_draft_tokens is not None
+                    and 1 <= speculative_num_draft_tokens <= min(record_len, 16)
+                ):
+                    raise ValueError(
+                        f"{compact_label} ReplaySSM needs 1-16 verify tokens and a record "
+                        "window at least as long as the verify window."
+                    )
+                replayssm_correction = torch.zeros(
+                    compact_shape, dtype=torch.float32, device=device
+                )
+                replayssm_normkey = torch.zeros_like(replayssm_correction)
+                replayssm_decay = torch.zeros_like(replayssm_correction)
+            elif _replayssm_on:
                 hv, v_dim, k_dim = temporal_state_shape
                 h_k = getattr(cache_params.shape, "num_k_heads_per_tp", hv)
                 L = linear_replayssm_cache_len
@@ -1020,6 +1066,9 @@ class MambaPool:
                     replayssm_rawv=replayssm_rawv,
                     replayssm_rawk=replayssm_rawk,
                     replayssm_beta=replayssm_beta,
+                    replayssm_correction=replayssm_correction,
+                    replayssm_normkey=replayssm_normkey,
+                    replayssm_decay=replayssm_decay,
                 )
                 intermediate_ssm_gb = (
                     get_tensor_size_bytes(intermediate_ssm_state_cache) / GB
@@ -1046,6 +1095,9 @@ class MambaPool:
                     replayssm_rawv=replayssm_rawv,
                     replayssm_rawk=replayssm_rawk,
                     replayssm_beta=replayssm_beta,
+                    replayssm_correction=replayssm_correction,
+                    replayssm_normkey=replayssm_normkey,
+                    replayssm_decay=replayssm_decay,
                 )
                 logger.info(
                     f"Mamba Cache is allocated. "
@@ -1053,7 +1105,9 @@ class MambaPool:
                     f"conv_state size: {get_tensor_size_bytes(conv_state) / GB:.2f}GB, "
                     f"ssm_state size: {get_tensor_size_bytes(temporal_state) / GB:.2f}GB "
                 )
-            if _replayssm_on:
+            if compact_label is not None:
+                logger.info("%s ReplaySSM FP32 records: length=%s", compact_label, record_len)
+            elif _replayssm_on:
                 logger.info(
                     f"GDN ReplaySSM ring buffers allocated "
                     f"(record_len={record_len}, fold={self.replayssm_spec_fold}, "
@@ -1324,6 +1378,9 @@ class MambaPool:
             "replayssm_rawv",
             "replayssm_rawk",
             "replayssm_beta",
+            "replayssm_correction",
+            "replayssm_normkey",
+            "replayssm_decay",
         }
     )
 
