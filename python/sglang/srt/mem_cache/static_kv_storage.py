@@ -1130,7 +1130,19 @@ def _static_state_entries(
                         draft_token_to_kv_pool.layer_router.wrapped_view()
                         or draft_token_to_kv_pool
                     )
-                dsa_layer_ids = None
+                if getattr(dsa_pool, "layer_shard_enabled", False):
+                    owned_layers = [
+                        i
+                        for i in range(dsa_pool.layer_num)
+                        if dsa_pool._is_layer_owned(dsa_pool.start_layer + i)
+                    ]
+                    dsa_layer_ids = [
+                        dsa_pool.model_layer_ids[i] for i in owned_layers
+                    ]
+                else:
+                    dsa_layer_ids = list(
+                        token_to_kv_pool.full_attention_layer_id_mapping
+                    )
                 if isinstance(draft_dsa_pool, DSATokenToKVPool):
                     if total_kv_layers is None:
                         raise ValueError(
@@ -1140,9 +1152,7 @@ def _static_state_entries(
                     dsa_ptrs += dp
                     dsa_lens += dl
                     dsa_item_lens += di
-                    dsa_layer_ids = list(
-                        token_to_kv_pool.full_attention_layer_id_mapping
-                    ) + remap_draft_layer_ids(
+                    dsa_layer_ids = dsa_layer_ids + remap_draft_layer_ids(
                         list(range(draft_dsa_pool.layer_num)), total_kv_layers
                     )
                 add(
@@ -1156,7 +1166,14 @@ def _static_state_entries(
                     tp, tl, ti = dsa_pool.get_compress_tail_buf_infos()
                     dp, dl, di = draft_dsa_pool.get_compress_tail_buf_infos()
                     if tp or dp:
-                        add(StateType.DSA_TAIL, tp + dp, tl + dl, ti + di)
+                        n_t = len(tp) // 2
+                        n_d = len(dp) // 2
+                        add(
+                            StateType.DSA_TAIL,
+                            tp[:n_t] + dp[:n_d] + tp[n_t:] + dp[n_d:],
+                            tl[:n_t] + dl[:n_d] + tl[n_t:] + dl[n_d:],
+                            ti[:n_t] + di[:n_d] + ti[n_t:] + di[n_d:],
+                        )
                 else:
                     append_dsa_tail(dsa_pool)
             if isinstance(token_to_kv_pool, QSATokenToKVPool):

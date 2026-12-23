@@ -2915,6 +2915,8 @@ class KVCacheConfigurator:
         quant_method = self._build_mha_quant_method(
             num_layers=len(full_attention_layer_ids)
         )
+        from sglang.srt.layers.cp.utils import get_glm_dsa_cp_layer_shard_info
+
         full_pool_class = self._hybrid_full_attention_pool_class(
             mha_pool_class=mha_pool_class,
             mla_pool_class=mla_pool_class,
@@ -2934,6 +2936,23 @@ class KVCacheConfigurator:
             extra_args["host_to_device_ratio"] = (
                 parse_hisparse_config().host_to_device_ratio
             )
+        (
+            dsa_cp_layer_shard_rank,
+            dsa_cp_layer_shard_size,
+        ) = get_glm_dsa_cp_layer_shard_info(self)
+        if dsa_cp_layer_shard_rank is not None:
+            if get_memory().enable_hisparse:
+                raise ValueError(
+                    "HiSparse cannot combine with DSA cache layer split."
+                )
+            from sglang.srt.mem_cache.dsa_cache_layer_split import (
+                LayerSplitDSATokenToKVPool,
+            )
+
+            full_pool_class = LayerSplitDSATokenToKVPool
+            extra_args["layer_shard_rank"] = dsa_cp_layer_shard_rank
+            extra_args["layer_shard_size"] = dsa_cp_layer_shard_size
+
         from sglang.srt.layers.attention.qsa.config import (
             parse_qsa_profile,
         )

@@ -324,6 +324,15 @@ def resolve_storage_layout_compatibility(server_args: Any):
         # and runtime attachment on the same requested host layout.
         return
     if (
+        cfg.hicache_storage_backend == "mooncake"
+        and cfg.enable_dsa_cache_layer_split
+    ):
+        # Layer-split prefill pools keep only this CP rank's layer shards and
+        # Mooncake supports MLA layer_first multi-buffer page transfers. The
+        # page_first backup path is unavailable on PPU (it needs the CUDA/HIP
+        # JIT one-layer kernel), so preserve layer_first here.
+        return
+    if (
         cfg.hicache_storage_backend not in ("mooncake", "npu_memcache")
         or cfg.hicache_mem_layout != "layer_first"
     ):

@@ -585,7 +585,7 @@ class DSAIndexerPoolHost(HostKVCache):
     def get_page_buffer_meta(self, indices):
         """Meta data for zero-copy storage I/O."""
         assert len(indices) % self.storage_page_span == 0
-        if self.layout not in ["page_first", "page_first_direct"]:
+        if self.layout not in ["layer_first", "page_first", "page_first_direct"]:
             raise ValueError(f"Unsupported layout: {self.layout}")
         ptr_list = []
         indices = indices.tolist()
@@ -594,6 +594,21 @@ class DSAIndexerPoolHost(HostKVCache):
         )
         key_bytes = page_stride_bytes * self.storage_pages_per_key
         base_ptr = self.index_k_with_scale_buffer.data_ptr()
+        if self.layout == "layer_first":
+            # layer_first stores [layer, page, stride]; each page is split into
+            # one contiguous buffer per layer (multi-buffer per key).
+            itemsize = self.indexer_dtype.itemsize
+            layer_stride_bytes = (
+                self.indexer_page_num * self.indexer_page_stride_size * itemsize
+            )
+            page_unit_bytes = self.indexer_page_stride_size * itemsize
+            span_bytes = self.storage_pages_per_key * page_unit_bytes
+            for i in range(0, len(indices), self.storage_page_span):
+                page_index = self._storage_page_number(indices[i])
+                page_base = base_ptr + page_index * page_unit_bytes
+                for layer_id in range(self.layer_num):
+                    ptr_list.append(page_base + layer_id * layer_stride_bytes)
+            return ptr_list, [span_bytes] * len(ptr_list)
         for i in range(0, len(indices), self.storage_page_span):
             page_index = self._storage_page_number(indices[i])
             ptr_list.append(base_ptr + page_index * page_stride_bytes)

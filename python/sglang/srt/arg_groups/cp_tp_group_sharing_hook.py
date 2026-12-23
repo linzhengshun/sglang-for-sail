@@ -2,6 +2,7 @@
 """Model integration and topology checks for CP-TP group sharing: prefill CP
 for hybrid linear-attention models where the CP group is the TP group."""
 
+import os
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import (
@@ -35,6 +36,32 @@ _INTERLEAVE_MODELS: set[str] = {
     "Glm5NextForConditionalGeneration",
     "KimiK31ForConditionalGeneration",
 }
+
+
+def _ppu_mooncake_ep_enabled(server_args: Any, cfg: Any, view: Any) -> bool:
+    return (
+        cfg.disaggregation_mode == "prefill"
+        and cfg.disaggregation_transfer_backend == "mooncake"
+        and server_args.disaggregation_transfer_backend == "mooncake"
+        and get_platform().is_ppu
+        and get_platform().device_sm == 89
+        and envs.MOONCAKE_PROTOCOL.get().lower() == "rdma"
+        and "MC_FORCE_TCP" not in os.environ
+        and view.ep_size == view.attn_cp_size > 1
+        and not cfg.enable_unified_memory
+    )
+
+
+def validate_cp_tp_group_sharing_after_a2a(server_args: Any, model: Any) -> None:
+    cfg, view = resolving_view(server_args), resolved_view(server_args)
+    if (
+        model.hf_config.architectures[0] != "Glm5NextForConditionalGeneration"
+        or cfg.disaggregation_mode == "null"
+        or not view.enable_cp_tp_group_sharing
+    ):
+        return
+    if view.ep_size > 1 and not _ppu_mooncake_ep_enabled(server_args, cfg, view):
+        raise ValueError("--ep-size > 1 is not supported with CP-TP group sharing.")
 
 
 def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
@@ -103,11 +130,14 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
             )
 
     unsupported = {
-        "enable-dsa-cache-layer-split": cfg.enable_dsa_cache_layer_split,
         "dcp-size > 1": cfg.dcp_size > 1,
         "enable-mixed-chunk": cfg.enable_mixed_chunk,
         "moe-dp-size > 1": cfg.moe_dp_size > 1,
     }
+    if arch != "Glm5NextForConditionalGeneration":
+        unsupported["enable-dsa-cache-layer-split"] = (
+            cfg.enable_dsa_cache_layer_split
+        )
     if arch == "Qwen4ExpForConditionalGeneration" or is_kimi_linear:
         unsupported |= {
             # On the TP-only path:
@@ -145,6 +175,8 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
                 and view.moe_a2a_backend == "megamoe"
                 and cfg.disaggregation_mode == "prefill"
             )
+            # PPU reports SM89 through device_sm; do not broaden this GLM layout to CUDA.
+            ppu_mooncake_ep = _ppu_mooncake_ep_enabled(server_args, cfg, view)
             # Decode pairs with this prefill as plain TP whether it runs no
             # speculation or one of the algorithms the check above admits.
             unsupported |= {
@@ -154,7 +186,8 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
                 ),
                 "pp-size > 1": cfg.pp_size > 1,
                 "dp-size > 1": cfg.dp_size > 1,
-                "ep-size > 1": view.ep_size > 1 and not glm_megamoe_ep,
+                "ep-size > 1": view.ep_size > 1
+                and not (glm_megamoe_ep or ppu_mooncake_ep),
             }
     elif arch == "KimiK31ForConditionalGeneration":
         # Prefill only: the decode node serves TP (+ DCP).
