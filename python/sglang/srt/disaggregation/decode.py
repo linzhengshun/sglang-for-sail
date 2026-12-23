@@ -4416,7 +4416,7 @@ class SchedulerDisaggregationDecodeMixin:
             # what follows it.
             start_idx = (
                 req.kv.pd_decode_prefix_len
-                if self.scheduler.enable_hisparse
+                if self.enable_hisparse
                 else req.kv.cache_protected_len
             )
             page_indices_gpu = page_indices_for_request(

@@ -4465,10 +4465,13 @@ class HybridLinearKVPool(KVCache):
         self.layer_shard_rank = getattr(self.full_kv_pool, "layer_shard_rank", None)
         self.layer_shard_size = getattr(self.full_kv_pool, "layer_shard_size", 1)
         if self.layer_shard_enabled:
-            local_start, _ = self.full_kv_pool._owned_local_layer_range()
-            self.full_kv_pool.layer_shard_start = self.full_kv_pool.model_layer_ids[
-                local_start
-            ]
+            local_start, local_end = self.full_kv_pool._owned_local_layer_range()
+            if local_start < local_end:
+                self.full_kv_pool.layer_shard_start = self.full_kv_pool.model_layer_ids[
+                    local_start
+                ]
+            else:
+                self.full_kv_pool.layer_shard_start = self.start_layer
         self.layer_shard_start = getattr(
             self.full_kv_pool, "layer_shard_start", self.start_layer
         )

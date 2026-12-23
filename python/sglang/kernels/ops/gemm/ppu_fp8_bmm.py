@@ -3,9 +3,7 @@
 from functools import cache
 from typing import Optional
 
-import deep_gemm
 import torch
-from sglang.kernels.ops.quantization.fp8_layout import per_row_quant_fp8_strided
 
 
 @cache
@@ -48,8 +46,17 @@ def ppu_fp8_bmm(
             raise ValueError("out must share lhs's device and have shape [H,M,N]")
     else:
         out = lhs.new_empty(shape)
+    try:
+        import deep_gemm
+    except ImportError as exc:
+        raise ImportError(
+            "PPU FP8 BMM requires the deep_gemm package."
+        ) from exc
+
     if rows == 0:
         return out
+
+    from sglang.kernels.ops.quantization.fp8_layout import per_row_quant_fp8_strided
 
     lhs_q, lhs_s = per_row_quant_fp8_strided(lhs)
     target = (

@@ -273,6 +273,7 @@ class DSATopKBackend(Enum):
         if not envs.SGLANG_DSA_FUSE_TOPK.get() or force_unfused_topk:
             if (
                 is_sail()
+                and self.is_sgl_kernel()
                 and _deepselect_available()
                 and _is_bf16_16b_aligned_2d(logits)
                 and lengths.dim() == 1

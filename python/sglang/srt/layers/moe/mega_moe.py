@@ -64,6 +64,10 @@ def _use_amd_flydsl_mega_moe() -> bool:
     return _is_hip and get_moe_a2a_backend().is_megamoe()
 
 
+def _is_ppu_fp8_mma_type(mma_type: Optional[str]) -> bool:
+    return _is_sail and mma_type in ("fp8xfp8", "fp8xfp8_channelwise")
+
+
 def _ppu_mega_moe_mma_type(mma_type: str) -> str:
     """Translate per-layer precision labels to the PPU DeepGEMM API."""
     return {
@@ -142,7 +146,11 @@ def check_mega_moe_shapes(hidden: int, intermediate: int, mma_type: str) -> None
     # Keep the existing restrictions on the other MMA paths.
     scale_group = 16 if mma_type == "nvfp4xnvfp4" else 32
     align = 128 if mma_type in ("fp8xfp4", "fp8xfp8", "mxf4xmxf4") else 16 * scale_group
-    hidden_align = 256 if mma_type == "fp8xfp8" else 16 * scale_group
+    hidden_align = (
+        256
+        if mma_type == "fp8xfp8_channelwise" or (_is_sail and mma_type == "fp8xfp8")
+        else 16 * scale_group
+    )
     if mma_type == "fp8xfp8_channelwise":
         # PPU channelwise FP8 uses one FP32 scale per token.
         hidden_align, align = 256, 128
@@ -161,7 +169,7 @@ def check_mega_moe_shapes(hidden: int, intermediate: int, mma_type: str) -> None
 
 
 def _mega_moe_fp8_quantization(experts) -> Optional[str]:
-    if _mega_moe_mma_type(experts) != "fp8xfp8":
+    if not _is_ppu_fp8_mma_type(_mega_moe_mma_type(experts)):
         return None
     return (
         "blockwise"
@@ -197,13 +205,16 @@ def pack_ppu_fp8_mega_moe_weights(
         (layer.w2_weight.data, s2_param.data),
         quantization=quantization,
     )
+    if quantization not in ("channelwise", "blockwise"):
+        raise ValueError(f"Unsupported PPU FP8 MegaMoE quantization: {quantization!r}")
     layer.w13_weight.data, s13_param.data = l1
     layer.w2_weight.data, s2_param.data = l2
     layer.mega_l1_weights = l1
     layer.mega_l2_weights = l2
-    layer._mega_moe_mma_type = "fp8xfp8"
-    if quantization == "blockwise":
-        layer._mega_moe_fp8_blockwise = True
+    layer._mega_moe_mma_type = (
+        "fp8xfp8_channelwise" if quantization == "channelwise" else "fp8xfp8"
+    )
+    layer._mega_moe_fp8_blockwise = quantization == "blockwise"
     if mega_moe_runtime.is_enabled():
         mega_moe_runtime.register_physical_weights(layer)
     layer._mega_moe_weights_built = True
@@ -228,7 +239,11 @@ def _get_mega_moe_symm_buffer(
     if _is_sail:
         mma_type = _ppu_mega_moe_mma_type(mma_type)
     fp8_quant = (
-        ("channelwise" if channelwise else (quantization or "channelwise"))
+        (
+            "channelwise"
+            if channelwise and quantization is None
+            else (quantization or "channelwise")
+        )
         if _is_sail and mma_type == "fp8xfp8"
         else None
     )
@@ -246,8 +261,8 @@ def _get_mega_moe_symm_buffer(
             activation,
             num_shared_experts,
             deep_gemm.get_num_sms(),
-            # FP8 pre-dispatch and compute share workspace generation state.
-            torch.cuda.current_stream() if mma_type == "fp8xfp8" else None,
+            # PPU FP8 pre-dispatch and compute share workspace generation state.
+            torch.cuda.current_stream() if _is_sail and mma_type == "fp8xfp8" else None,
         )
         buf = _MEGA_MOE_SYMM_BUFFER.get(key)
         if buf is None:
@@ -304,15 +319,13 @@ def _destroy_mega_moe_localizer() -> None:
 def is_mega_moe_experts_ready(experts) -> bool:
     if not experts._mega_moe_weights_built:
         return False
-    if getattr(experts, "_mega_moe_mma_type", None) == "fp8xfp8":
-        return _is_sail and _device_sm == 89
     if _is_sail:
         if getattr(experts, "_mega_moe_mma_type", None) == SM80_INT8_MMA_TYPE:
             return _device_sm == 80
-        return _device_sm >= 89 and _mega_moe_mma_type(experts) in (
-            "mxf4xmxf4",
-            "fp8xfp8_channelwise",
-        )
+        mma_type = _mega_moe_mma_type(experts)
+        if mma_type in ("fp8xfp8", "fp8xfp8_channelwise"):
+            return _device_sm == 89
+        return _device_sm >= 89 and mma_type == "mxf4xmxf4"
     if _device_sm == 90:
         return is_sm90_fp8_mega_moe_available(experts)
     # The SM100 mega kernels exist for compute capability 10.x only.
@@ -358,12 +371,10 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
 
     if not get_moe_a2a_backend().is_megamoe():
         return False
-    fp8_channelwise = getattr(moe.experts, "_mega_moe_mma_type", None) == "fp8xfp8"
+    is_ppu_fp8 = _is_ppu_fp8_mma_type(getattr(moe.experts, "_mega_moe_mma_type", None))
     if not is_mega_moe_experts_ready(moe.experts):
-        if fp8_channelwise:
-            raise RuntimeError(
-                "PPU FP8 MegaMoE needs packed channelwise weights on SM89."
-            )
+        if is_ppu_fp8:
+            raise RuntimeError("PPU FP8 MegaMoE needs packed weights on SM89.")
         return False
     if get_is_capture_mode():
         return True
@@ -381,7 +392,7 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
         max_tokens_per_rank = hidden_states.shape[0]
     cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
     ret = max_tokens_per_rank <= cap
-    if not ret and fp8_channelwise:
+    if not ret and is_ppu_fp8:
         raise RuntimeError(
             f"PPU FP8 MegaMoE has no unpacked fallback: {max_tokens_per_rank} tokens "
             f"exceed SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK={cap}."
@@ -433,7 +444,10 @@ def forward_mega_moe(
 
     num_tokens = hidden_states.shape[0]
     valid_rows = None
-    if _mega_moe_mma_type(moe.experts) == "fp8xfp8" and forward_batch is not None:
+    if (
+        _is_ppu_fp8_mma_type(_mega_moe_mma_type(moe.experts))
+        and forward_batch is not None
+    ):
         bound = forward_batch.moe_num_token_non_padded()
         if bound is not None:
             valid_rows = torch.arange(num_tokens, device=hidden_states.device) < bound
@@ -767,13 +781,13 @@ def run_mega_routed_experts(
     )
 
     mma_type = _mega_moe_mma_type(experts)
-    fp8_channelwise = mma_type == "fp8xfp8"
+    is_ppu_fp8 = _is_ppu_fp8_mma_type(mma_type)
     ultra_ep_manager = getattr(experts, "_ultra_ep_ppu_mega_manager", None)
-    if ultra_ep_manager is not None and (
-        not _is_sail or mma_type not in ("fp8xfp8", "mxf4xmxf4")
+    if ultra_ep_manager is not None and not (
+        is_ppu_fp8 or (_is_sail and mma_type == "mxf4xmxf4")
     ):
         raise ValueError("UltraEP requires PPU FP8 or MXFP4 W4A4 MegaMoE.")
-    if fp8_channelwise:
+    if is_ppu_fp8:
         if not is_mega_moe_experts_ready(experts):
             raise RuntimeError("PPU FP8 MegaMoE needs packed weights on SM89.")
         if (
@@ -826,7 +840,7 @@ def run_mega_routed_experts(
     # Both FP8 types go through the JIT pre-dispatch below, which folds the scale
     # in-kernel; scaling here as well would apply it twice.
     jit_pre_dispatch = not _is_sail and mma_type in ("fp8xfp4", "fp8xfp8")
-    if routed_scaling_factor != 1.0 and not fp8_channelwise:
+    if routed_scaling_factor != 1.0 and not is_ppu_fp8:
         assert not routing_in_buffer
         if not jit_pre_dispatch:
             topk_weights_in = topk_weights_in * routed_scaling_factor
@@ -865,7 +879,7 @@ def run_mega_routed_experts(
             buf.topk_idx,
             buf.topk_weights,
             num_tokens=num_tokens,
-            group_size=0 if mma_type in ("fp8xfp8", "fp8xfp8_channelwise") else 32,
+            group_size=0 if is_ppu_fp8 else 32,
             mma_type=_ppu_mega_moe_mma_type(mma_type),
         )
         if mma_type != "mxf4xmxf4":
@@ -956,7 +970,7 @@ def run_mega_routed_experts(
     # The CUDA tvm-ffi binding also requires a non-null output pointer.
     output_rows = (
         num_tokens
-        if _is_sail and not fp8_channelwise and ultra_ep_manager is None
+        if _is_sail and not is_ppu_fp8 and ultra_ep_manager is None
         else max(num_tokens, 1)
     )
     y = torch.empty(
@@ -982,6 +996,7 @@ def run_mega_routed_experts(
                 "mxf4xmxf4": "fp4_fp4_mega_moe",
                 "fp8xmxfp4": "fp8_fp4_mega_moe",
                 "bf16xmxfp4": "bf16_fp4_mega_moe",
+                "fp8xfp8": "fp8_fp8_mega_moe",
                 "fp8xfp8_channelwise": "fp8_fp8_mega_moe",
             }[mma_type]
             mega_moe_kernel = getattr(deep_gemm, kernel_name)
@@ -999,7 +1014,7 @@ def run_mega_routed_experts(
             **kernel_kwargs,
         )
     y = y[:num_tokens]
-    if fp8_channelwise and routed_scaling_factor != 1.0:
+    if is_ppu_fp8 and routed_scaling_factor != 1.0:
         # Match the verified FP8 runner: scale the combined BF16 rows before
         # the model adds its separate shared expert output.
         y.mul_(routed_scaling_factor)

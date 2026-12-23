@@ -371,6 +371,12 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         return super().layer_buffer_rows(layer_index)
 
     def _create_buffers(self):
+        if self.layer_num < self.layer_shard_size:
+            raise ValueError(
+                "DSA cache layer split requires at least one full-attention layer "
+                f"per CP rank (got layer_num={self.layer_num}, "
+                f"layer_shard_size={self.layer_shard_size})."
+            )
         self._log_layer_shard_plan()
         super()._create_buffers()
         with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):

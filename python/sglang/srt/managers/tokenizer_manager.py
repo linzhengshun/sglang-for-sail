@@ -1507,6 +1507,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 obj.sampling_params["max_new_tokens"] = min(
                     max_new_tokens, self.context_len - input_token_num
                 )
+            if (
+                get_parallel().enable_dsa_cache_layer_split
+                and get_disagg().disaggregation_mode == "null"
+            ):
+                effective_max_new_tokens = obj.sampling_params.get("max_new_tokens")
+                if effective_max_new_tokens is None or effective_max_new_tokens > 1:
+                    raise ValueError(
+                        "DSA cache layer split on a standalone worker is prefill-only "
+                        "and requires max_new_tokens <= 1."
+                    )
         elif input_token_num >= self.context_len:
             # Preserve the embedding-only truncation contract.
             if self.allow_auto_truncate:

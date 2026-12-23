@@ -4186,7 +4186,18 @@ class DeepseekSparseAttnBackend(
             require_sparse_fp8_attention,
         )
 
-        require_sparse_fp8_attention()
+        decode_align = (
+            _PPU_Q8_SCAN_TILE if self.dsa_index_kpool > 1 else _PPU_Q8_TOPK_TILE
+        )
+        decode_padded_width = (
+            (logical_topk + decode_align - 1) // decode_align
+        ) * decode_align
+        require_rope_decode = (
+            mode != "prefill"
+            and self.kv_lora_rank + self.qk_rope_head_dim == 576
+            and decode_padded_width <= 2048
+        )
+        require_sparse_fp8_attention(require_decode=require_rope_decode)
         self.supports_mha_one_shot = False
         self._ppu_q8_max_num_tokens = 0
         self._ppu_q8_buffers: dict[tuple, torch.Tensor] = {}

@@ -18,29 +18,40 @@ _IMPORT_ERROR = ImportError(
     "Failed to import flash_mla for PPU. "
     "Ensure the flash_mla package is installed in your PPU environment."
 )
-_validated = False
+_validated_base = False
+_validated_decode = False
 
 
-def require_sparse_fp8_attention() -> None:
+def require_sparse_fp8_attention(*, require_decode: bool = False) -> None:
     """Validate the FlashMLA-for-sail dependency and PPU0015 runtime."""
-    global _validated
-    if _validated:
-        return
-    if _import_error is not None:
-        raise _IMPORT_ERROR from _import_error
-    if not getattr(torch.version, "ppu", None):
-        raise RuntimeError("PPU flashmla_sparse_q8 requires a SAIL Torch build.")
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 9):
-        raise RuntimeError("PPU flashmla_sparse_q8 requires PPU0015 (SM89).")
-    if not all(
-        callable(getattr(_flashmla, name, None))
-        for name in ("flash_mla_sparse_quantized_fwd", "QuantizedAttentionConfig")
-    ):
-        raise RuntimeError(
-            "PPU flashmla_sparse_q8 requires a FlashMLA wheel with "
-            "flash_mla_sparse_quantized_fwd and QuantizedAttentionConfig."
-        )
-    _validated = True
+    global _validated_base, _validated_decode
+    if not _validated_base:
+        if _import_error is not None:
+            raise _IMPORT_ERROR from _import_error
+        if not getattr(torch.version, "ppu", None):
+            raise RuntimeError("PPU flashmla_sparse_q8 requires a SAIL Torch build.")
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (
+            8,
+            9,
+        ):
+            raise RuntimeError("PPU flashmla_sparse_q8 requires PPU0015 (SM89).")
+        if not all(
+            callable(getattr(_flashmla, name, None))
+            for name in ("flash_mla_sparse_quantized_fwd", "QuantizedAttentionConfig")
+        ):
+            raise RuntimeError(
+                "PPU flashmla_sparse_q8 requires a FlashMLA wheel with "
+                "flash_mla_sparse_quantized_fwd and QuantizedAttentionConfig."
+            )
+        _validated_base = True
+    if require_decode and not _validated_decode:
+        if not callable(
+            getattr(_flashmla, "flash_mla_sparse_quantized_decode_fwd", None)
+        ):
+            raise RuntimeError(
+                "PPU RoPE FP8 decode requires flash_mla_sparse_quantized_decode_fwd."
+            )
+        _validated_decode = True
 
 
 def flash_mla_sparse_quantized_fwd(
@@ -76,9 +87,7 @@ def flash_mla_sparse_quantized_decode_fwd(
     d_v: int = 512,
     topk_length: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    require_sparse_fp8_attention()
-    if not callable(getattr(_flashmla, "flash_mla_sparse_quantized_decode_fwd", None)):
-        raise RuntimeError("PPU RoPE FP8 decode requires flash_mla_sparse_quantized_decode_fwd.")
+    require_sparse_fp8_attention(require_decode=True)
     out, _ = _flashmla.flash_mla_sparse_quantized_decode_fwd(
         q,
         kv,

@@ -1453,19 +1453,12 @@ class HiSparseCoordinator:
         self.spec_swap.free_unrotated_scratch(req.kv.req_pool_idx)
         req.hisparse_staging = False
 
-    def release_request(self, req: Req):
+    def release_request(self, req: Req, *, checkpoint: bool = False):
         """Free what a request holds here, whether finished, aborted or retracted."""
         if req.hisparse_staging:
             self._release_staging(req)
         else:
-            from sglang.srt.runtime_context import get_disagg
-
-            cache = (
-                None
-                if get_disagg().disaggregation_mode == "null" and req.finished()
-                else False
-            )
-            self.request_finished(req, cache=cache)
+            self.request_finished(req, cache=None if checkpoint else False)
 
     def request_finished(self, req: Req, cache: Optional[bool] = None):
         # release resources only after the execution of a potential overlapped batch

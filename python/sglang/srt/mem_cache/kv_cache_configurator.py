@@ -3882,6 +3882,7 @@ class KVCacheConfigurator:
         replayssm_active = get_exec().mamba.enable_linear_replayssm_spec and (
             self.hybrid_gdn_config is not None or self.hybrid_kda_config is not None
         )
+        compact_ppu_kda_replay = False
         if replayssm_active:
             # GDN sizes the fold window to the draft maximum; the KDA ring
             # stays --linear-replayssm-cache-len long (mirrors MambaPool).
@@ -3892,10 +3893,19 @@ class KVCacheConfigurator:
                 record_len = max_draft_tokens
             else:
                 record_len = get_exec().mamba.linear_replayssm_cache_len
-            from sglang.srt.configs.mamba_utils import ppu_flashkda_replayssm_layout
+            from sglang.srt.configs.mamba_utils import (
+                ppu_flashkda_replayssm_layout,
+                ppu_kda_replayssm_native_enabled,
+            )
 
             cache_params = config.mamba2_cache_params
-            flashkda_layout = ppu_flashkda_replayssm_layout(cache_params, record_len)
+            native_ppu_kda_replay = ppu_kda_replayssm_native_enabled(cache_params)
+            flashkda_layout = (
+                None
+                if native_ppu_kda_replay
+                else ppu_flashkda_replayssm_layout(cache_params, record_len)
+            )
+            compact_ppu_kda_replay = native_ppu_kda_replay or flashkda_layout is not None
             replayssm_ring_per_req = cache_params.replayssm_ring_bytes_per_req(
                 record_len=record_len,
                 flashkda_layout=flashkda_layout,
@@ -3914,8 +3924,13 @@ class KVCacheConfigurator:
                 * (max_stage_mamba_layers + decode_nextn_layers)
                 / max_stage_mamba_layers
             )
-        request_scoped = replayssm_active and (
-            self.hybrid_kda_config is None or host_only_mamba_checkpoint()
+        # Compact PPU KDA ReplaySSM (native / flashkda) allocates slot-indexed
+        # buffers over the whole Mamba pool (size + 1) even under host-only
+        # checkpoints, so charge them per slot rather than per live request.
+        request_scoped = (
+            replayssm_active
+            and not compact_ppu_kda_replay
+            and (self.hybrid_kda_config is None or host_only_mamba_checkpoint())
         )
         replayssm_fixed_bytes, replayssm_ring_per_slot = replayssm_ring_memory_charge(
             replayssm_ring_per_req,
