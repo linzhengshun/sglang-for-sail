@@ -55,7 +55,7 @@ from sglang.srt.mem_cache.unified_cache.component_type import (
     ComponentType,
     tree_slot_ids,
 )
-from sglang.srt.runtime_context import get_memory, get_parallel, get_serving
+from sglang.srt.runtime_context import get_exec, get_memory, get_parallel, get_serving
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
@@ -1106,7 +1106,7 @@ def _state_host_layout() -> str:
     # pool has no separate K/V buffers, so kv_split does not apply; override
     # to page_first_direct.
     layout = get_memory().hicache_mem_layout
-    if layout in ("page_first_kv_split", "layer_first_kv_split"):
+    if layout not in ("page_first", "page_first_direct"):
         return "page_first_direct"
     return layout
 
@@ -2178,6 +2178,21 @@ class _DeepSeekV4Strategy(StackStrategy):
         )
 
 
+def _reuse_shared_hisparse_group(
+    params: CacheInitParams, config: HostPoolConfig
+) -> Optional[HostPoolGroup]:
+    shared_group = getattr(params, "shared_hisparse_hicache_group", None)
+    if shared_group is None:
+        return None
+    assert shared_group.anchor_entry.device_pool is config.root
+    assert shared_group.page_size == params.page_size
+    assert shared_group.anchor_entry.packed_draft_device_pools == tuple(
+        params.mtp_draft_device_pools
+    )
+    logger.info("Reusing HiSparse host pool group=%d for HiCache", id(shared_group))
+    return shared_group
+
+
 class _MambaStrategy(StackStrategy):
     def matches(self, kvcache, components):
         return kvcache.layer_router.wrapped_view() is not None and components == {
@@ -2209,21 +2224,49 @@ class _MambaStrategy(StackStrategy):
         full_layer_mapping = _stage_local_layer_mapping(
             kvcache.full_attention_layer_id_mapping, kvcache.start_layer
         )
-        host_pool_group, cache_controller, config = build_hybrid_mamba_stack(
-            params=params,
-            kv_pool=kvcache,
-            mamba_pool=params.token_to_kv_pool_allocator.state.pool,
-            full_layer_mapping=full_layer_mapping,
-            start_layer=kvcache.start_layer,
-            load_cache_event=load_cache_event,
-            storage_backend=storage_backend,
-            host_mamba_evict_fn=lambda n: cache.evict_host(n, ComponentType.MAMBA),
-            device_mamba_evict_fn=lambda n: _evict_mamba_for_device_alloc(cache, n),
-            prefetch_threshold=prefetch_threshold,
-            model_name=model_name,
-            storage_backend_extra_config=storage_backend_extra_config,
-            enable_storage_metrics=enable_storage_metrics,
-        )
+        shared_group = getattr(params, "shared_hisparse_hicache_group", None)
+        if shared_group is not None:
+            mamba_pool = params.token_to_kv_pool_allocator.state.pool
+            mamba_info = _mamba_info(mamba_pool)
+            mamba_layer_mapping = _mamba_layer_mapping(mamba_info, kvcache.start_layer)
+            transfer_layer_id_max = (
+                max(full_layer_mapping.keys() | mamba_layer_mapping.keys()) + 1
+            )
+            config = prepare_host_pool_config(
+                root=kvcache,
+                full_layer_mapping=full_layer_mapping,
+                transfer_layer_id_max=transfer_layer_id_max,
+                transfer_page_size=params.page_size,
+                packed_draft_device_pools=params.mtp_draft_device_pools,
+            )
+            host_pool_group = _reuse_shared_hisparse_group(params, config)
+            cache_controller = _build_cache_controller(
+                params=params,
+                host_pool_group=host_pool_group,
+                transfer_layer_id_max=transfer_layer_id_max,
+                load_cache_event=load_cache_event,
+                storage_backend=storage_backend,
+                prefetch_threshold=prefetch_threshold,
+                model_name=model_name,
+                storage_backend_extra_config=storage_backend_extra_config,
+                enable_storage_metrics=enable_storage_metrics,
+            )
+        else:
+            host_pool_group, cache_controller, config = build_hybrid_mamba_stack(
+                params=params,
+                kv_pool=kvcache,
+                mamba_pool=params.token_to_kv_pool_allocator.state.pool,
+                full_layer_mapping=full_layer_mapping,
+                start_layer=kvcache.start_layer,
+                load_cache_event=load_cache_event,
+                storage_backend=storage_backend,
+                host_mamba_evict_fn=lambda n: cache.evict_host(n, ComponentType.MAMBA),
+                device_mamba_evict_fn=lambda n: _evict_mamba_for_device_alloc(cache, n),
+                prefetch_threshold=prefetch_threshold,
+                model_name=model_name,
+                storage_backend_extra_config=storage_backend_extra_config,
+                enable_storage_metrics=enable_storage_metrics,
+            )
         return StackBuildResult(
             host_pool_group=host_pool_group,
             cache_controller=cache_controller,
@@ -2438,7 +2481,14 @@ class _KvStrategy(StackStrategy):
     def matches(self, kvcache, components):
         # A pool wrapping sub-pool views has a strategy of its own.
         router = kvcache.layer_router
-        if len(router.sub_pools()) > 1 or router.wrapped_view() is not None:
+        hybrid_full_only = (
+            components == {ComponentType.FULL}
+            and getattr(kvcache, "full_attention_layer_id_mapping", None) is not None
+            and len(router.sub_pools()) == 1
+        )
+        if not hybrid_full_only and (
+            len(router.sub_pools()) > 1 or router.wrapped_view() is not None
+        ):
             return False
         if any(strategy.owns(kvcache) for strategy in _STRATEGIES):
             return False
@@ -2467,19 +2517,29 @@ class _KvStrategy(StackStrategy):
         model_name=None,
         enable_storage_metrics=False,
     ):
+        if getattr(kvcache, "full_attention_layer_id_mapping", None) is not None:
+            full_layer_mapping = _stage_local_layer_mapping(
+                kvcache.full_attention_layer_id_mapping, kvcache.start_layer
+            )
+            transfer_layer_id_max = max(full_layer_mapping.keys()) + 1
+        else:
+            full_layer_mapping = {i: i for i in range(kvcache.layer_num)}
+            transfer_layer_id_max = kvcache.layer_num
         config = prepare_host_pool_config(
             root=kvcache,
-            full_layer_mapping={i: i for i in range(kvcache.layer_num)},
-            transfer_layer_id_max=kvcache.layer_num,
+            full_layer_mapping=full_layer_mapping,
+            transfer_layer_id_max=transfer_layer_id_max,
             transfer_page_size=params.page_size,
             packed_draft_device_pools=params.mtp_draft_device_pools,
         )
-        host_pool_group = build_host_pool_group(config=config)
+        host_pool_group = _reuse_shared_hisparse_group(params, config)
+        if host_pool_group is None:
+            host_pool_group = build_host_pool_group(config=config)
         cache_controller = _build_cache_controller(
             params=params,
             host_pool_group=host_pool_group,
             # The controller adds packed draft transfers after target layers.
-            transfer_layer_id_max=kvcache.layer_num,
+            transfer_layer_id_max=transfer_layer_id_max,
             load_cache_event=load_cache_event,
             storage_backend=storage_backend,
             prefetch_threshold=prefetch_threshold,
@@ -2497,6 +2557,85 @@ class _KvStrategy(StackStrategy):
             pools_desc=" + ".join(name.value.upper() for name in config.pool_names),
             device_pool_names=config.pool_names,
         )
+
+
+def build_dsa_hisparse_hicache_group(
+    *,
+    kvcache: Any,
+    page_size: int,
+    mtp_draft_device_pools: tuple[Any, ...],
+    mtp_draft_mamba_pools: tuple[Any, ...] = (),
+    state_slots_allocator: Any = None,
+) -> HostPoolGroup:
+    from types import SimpleNamespace
+
+    from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+
+    if isinstance(kvcache, HybridLinearKVPool) and getattr(
+        kvcache, "mamba_pool", None
+    ) is not None:
+        full_layer_mapping = _stage_local_layer_mapping(
+            kvcache.full_attention_layer_id_mapping, kvcache.start_layer
+        )
+        if get_exec().mamba.decode_state_free_radix:
+            transfer_layer_id_max = max(full_layer_mapping.keys()) + 1
+            config = prepare_host_pool_config(
+                root=kvcache,
+                full_layer_mapping=full_layer_mapping,
+                transfer_layer_id_max=transfer_layer_id_max,
+                transfer_page_size=page_size,
+                packed_draft_device_pools=mtp_draft_device_pools,
+            )
+            return build_host_pool_group(config=config)
+        mamba_pool = kvcache.mamba_pool
+        mamba_info = _mamba_info(mamba_pool)
+        mamba_layer_mapping = _mamba_layer_mapping(mamba_info, kvcache.start_layer)
+        transfer_layer_id_max = (
+            max(full_layer_mapping.keys() | mamba_layer_mapping.keys()) + 1
+        )
+        config = prepare_host_pool_config(
+            root=kvcache,
+            full_layer_mapping=full_layer_mapping,
+            transfer_layer_id_max=transfer_layer_id_max,
+            transfer_page_size=page_size,
+            packed_draft_device_pools=mtp_draft_device_pools,
+        )
+        kv_host_pool = build_kv_host_pool(
+            kv_pool=config.root,
+            page_size=page_size,
+            host_size=None,
+            mtp_draft_device_pools=config.packed_draft_device_pools,
+        )
+        params_stub = SimpleNamespace(
+            mtp_draft_mamba_pools=mtp_draft_mamba_pools,
+            token_to_kv_pool_allocator=SimpleNamespace(
+                state_slots=state_slots_allocator
+            ),
+        )
+        entries = _build_pool_entries(
+            config=config, root_host_pool=kv_host_pool
+        ) + [
+            _mamba_entry(
+                params=params_stub,
+                mamba_pool=mamba_pool,
+                info=mamba_info,
+                layer_mapping=mamba_layer_mapping,
+                transfer_layer_id_max=transfer_layer_id_max,
+                host_size=0,
+                host_evict_fn=None,
+                device_evict_fn=None,
+            )
+        ]
+        return HostPoolGroup(entries)
+
+    config = prepare_host_pool_config(
+        root=kvcache,
+        full_layer_mapping={i: i for i in range(kvcache.layer_num)},
+        transfer_layer_id_max=kvcache.layer_num,
+        transfer_page_size=page_size,
+        packed_draft_device_pools=mtp_draft_device_pools,
+    )
+    return build_host_pool_group(config=config)
 
 
 # Resolved first-to-last; _KvStrategy is the catch-all for single KV pools.

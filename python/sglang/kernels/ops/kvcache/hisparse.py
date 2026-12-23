@@ -74,9 +74,10 @@ def _jit_spec_module(
     )
 
 
-# Mirrors the static_asserts in kvcacheio/hisparse_spec.cuh.
-SPEC_SWAP_MAX_STEPS = 8
-SPEC_SWAP_MAX_OCCURRENCES = 16384
+# Mirrors the static_asserts in kvcacheio/hisparse_spec.cuh:
+# COMPACT_APPROX_CLAIM_FLAG = 1 << 29 and SCRATCH_HASH_CAPACITY_SCALE = 2,
+# so the doubled scratch hash table fits up to 1 << 28 occurrences.
+SPEC_SWAP_MAX_OCCURRENCES = 1 << 28
 
 
 def load_cache_to_device_buffer_spec_mla(
@@ -109,11 +110,9 @@ def load_cache_to_device_buffer_spec_mla(
     [host base address, row stride in bytes] for the shared HiCache host pool.
     """
     _, num_steps, num_top_k = top_k_tokens.shape
-    if not 2 <= num_steps <= SPEC_SWAP_MAX_STEPS and not (
-        num_steps == 1 and device_locs is not None
-    ):
+    if num_steps < 2 and not (num_steps == 1 and device_locs is not None):
         raise ValueError(
-            f"HiSparse speculative swap requires 2-{SPEC_SWAP_MAX_STEPS} steps, "
+            "HiSparse speculative swap requires at least 2 steps, "
             f"or one resident-device step; got {num_steps}."
         )
     hot_buffer_size = state.cache_policy.size(1)
@@ -194,7 +193,7 @@ def load_cache_to_device_buffer_spec_mla(
         device_locs is not None,
         host_binding is not None,
         # Draft and verification reuse metadata without changing its hash layout.
-        min(SPEC_SWAP_MAX_OCCURRENCES, state.scratch_state.size(1) // 5),
+        min(SPEC_SWAP_MAX_OCCURRENCES, state.scratch_state.size(1) // 9),
     )
     empty_device = torch.empty(0, device=device_buffer.device)
 

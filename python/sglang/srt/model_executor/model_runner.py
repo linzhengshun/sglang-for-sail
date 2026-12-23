@@ -532,6 +532,7 @@ class ModelRunner:
 
         # For hisparse (must be set before initialize() so CUDA graph capture can see it)
         self.hisparse_coordinator = None
+        self.shared_hisparse_hicache_group = None
 
         # The native overlap path replaces this during load_model(). Keep the
         # no-pending-work invariant for lightweight backends that override the
@@ -1130,8 +1131,10 @@ class ModelRunner:
         # Captured decode bs; exposed via /get_server_info for role-switch queries.
         self.decode_cuda_graph_capture_bs: list[int] = []
 
-    def maybe_init_hisparse_coordinator(self):
+    def maybe_init_hisparse_coordinator(self, host_pool_group=None):
         if not self.enable_hisparse:
+            return
+        if host_pool_group is None and get_memory().enable_hierarchical_cache:
             return
         from sglang.srt.managers.hisparse_coordinator import (
             HiSparseCoordinator,
@@ -1140,9 +1143,13 @@ class ModelRunner:
         from sglang.srt.mem_cache.sparsity import parse_hisparse_config
 
         hisparse_cfg = parse_hisparse_config()
-        hisparse_top_k = getattr(
-            self.model_config.hf_text_config, "index_topk", hisparse_cfg.top_k
-        )
+        hf_text_config = self.model_config.hf_text_config
+        index_topk = getattr(hf_text_config, "index_topk", None)
+        if index_topk is None:
+            hisparse_top_k = hisparse_cfg.top_k
+        else:
+            index_kpool = getattr(hf_text_config, "index_kpool", 1) or 1
+            hisparse_top_k = index_topk + max(0, index_kpool - 1)
         self.hisparse_coordinator = HiSparseCoordinator(
             req_to_token_pool=self.req_to_token_pool,
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
@@ -1160,6 +1167,7 @@ class ModelRunner:
                 if self.spec_algorithm.is_none()
                 else get_spec().speculative_num_draft_tokens or 0
             ),
+            host_pool_group=host_pool_group,
         )
 
     def post_capture_resize_kv_pool(self, *, draft_runners=()):
