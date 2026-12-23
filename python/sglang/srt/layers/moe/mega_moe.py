@@ -263,7 +263,10 @@ def _destroy_mega_moe_localizer() -> None:
 def is_mega_moe_experts_ready(experts) -> bool:
     if not experts._mega_moe_weights_built:
         return False
-    if getattr(experts, "_mega_moe_mma_type", None) == "fp8xfp8":
+    if getattr(experts, "_mega_moe_mma_type", None) in (
+        "fp8xfp8",
+        "fp8xfp8_channelwise",
+    ):
         return _is_sail and _device_sm == 89
     if _is_sail:
         if getattr(experts, "_mega_moe_mma_type", None) == SM80_INT8_MMA_TYPE:
@@ -317,7 +320,10 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
 
     if not get_moe_a2a_backend().is_megamoe():
         return False
-    fp8_channelwise = getattr(moe.experts, "_mega_moe_mma_type", None) == "fp8xfp8"
+    fp8_channelwise = getattr(moe.experts, "_mega_moe_mma_type", None) in (
+        "fp8xfp8",
+        "fp8xfp8_channelwise",
+    )
     if not is_mega_moe_experts_ready(moe.experts):
         if fp8_channelwise:
             raise RuntimeError(
@@ -736,11 +742,15 @@ def run_mega_routed_experts(
     )
 
     mma_type = _mega_moe_mma_type(experts)
-    fp8_channelwise = mma_type == "fp8xfp8"
+    fp8_channelwise = mma_type in ("fp8xfp8", "fp8xfp8_channelwise")
     num_experts = experts.num_experts
     ultra_ep_manager = getattr(experts, "_ultra_ep_ppu_mega_manager", None)
     if ultra_ep_manager is not None:
-        if not _is_sail or mma_type not in ("fp8xfp8", "mxf4xmxf4"):
+        if not _is_sail or mma_type not in (
+            "fp8xfp8",
+            "fp8xfp8_channelwise",
+            "mxf4xmxf4",
+        ):
             raise ValueError("UltraEP requires PPU channelwise FP8 or MXFP4 W4A4.")
         num_experts = ultra_ep_manager.num_global_physical_experts
     if fp8_channelwise:
