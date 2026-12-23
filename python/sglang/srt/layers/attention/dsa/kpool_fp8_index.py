@@ -1,3 +1,4 @@
+import logging
 from functools import lru_cache
 from typing import Optional, Tuple
 
@@ -6,6 +7,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from sglang.kernels.ops.attention.dsa.triton_kernel import _quantize_mxfp4_row
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.utils import (
     INDEXER_K_CACHE_PRESHUFFLE_TILE,
@@ -18,6 +20,16 @@ _is_cuda = is_cuda()
 BLOCK_SIZE_K = 64
 INDEX_HEAD_DIM = 128
 KPOOL_SCORE_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
+logger = logging.getLogger(__name__)
+_KPOOL_ROUTE_LOGGED: set = set()
+
+
+def _log_kpool_route_once(reason: str) -> None:
+    if reason in _KPOOL_ROUTE_LOGGED:
+        return
+    _KPOOL_ROUTE_LOGGED.add(reason)
+    logger.warning("index_kpool top-k used the fp32 fallback: %s", reason)
 
 
 @lru_cache(maxsize=1)
@@ -32,6 +44,50 @@ def _preshuffle_tile() -> int:
     """Tile width for the index-K cache, or 0 to keep the row-major layout."""
     return (
         INDEXER_K_CACHE_PRESHUFFLE_TILE if aiter_can_use_preshuffle_paged_mqa() else 0
+    )
+
+
+def _kpool_uses_fp4_cache(pool) -> bool:
+    """Follow the allocated pool layout, including hybrid target/draft wrappers."""
+    return bool(getattr(pool, "use_fp4_indexer", False))
+
+
+def _kpool_cache_dtype(pool) -> torch.dtype:
+    if _kpool_uses_fp4_cache(pool):
+        assert not _kpool_quant_int8(), "MXFP4 and INT8 KPool are mutually exclusive"
+        return torch.uint8
+    return torch.int8 if _kpool_quant_int8() else torch.float8_e4m3fn
+
+
+def _kpool_scale_dtype(pool) -> torch.dtype:
+    return torch.int32 if _kpool_uses_fp4_cache(pool) else torch.float32
+
+
+def _kpool_key_bytes(pool) -> int:
+    return INDEX_HEAD_DIM // 2 if _kpool_uses_fp4_cache(pool) else INDEX_HEAD_DIM
+
+
+@triton.jit
+def _store_mxfp4_kpool_row(
+    buf_ptr,
+    scale_ptr,
+    loc,
+    packed,
+    scale,
+    PAGE_BYTES: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    mask,
+):
+    """Store 64 packed E2M1 bytes followed by four UE8M0 bytes per slot."""
+    page = loc.to(tl.int64) // PAGE_SIZE
+    slot = loc % PAGE_SIZE
+    tl.store(
+        buf_ptr + page * PAGE_BYTES + slot * 64 + tl.arange(0, 64), packed, mask
+    )
+    tl.store(
+        scale_ptr + page * (PAGE_BYTES // 4) + PAGE_SIZE * 16 + slot,
+        scale,
+        mask,
     )
 
 
@@ -90,10 +146,11 @@ def gather_index_k_scale_prefix_into(
     assert buf.dtype == torch.uint8
     assert page_indices.dtype in (torch.int32, torch.int64)
     assert k_out.dtype == torch.uint8
-    assert scale_out.dtype == torch.float32
+    assert scale_out.dtype == _kpool_scale_dtype(pool)
     assert pool.index_page_size == BLOCK_SIZE_K
     assert k_out.shape[0] >= seq_len
-    assert k_out.shape[1] == INDEX_HEAD_DIM
+    key_bytes = _kpool_key_bytes(pool)
+    assert k_out.shape[1] == key_bytes
     assert scale_out.shape[0] >= seq_len
     assert buf.is_contiguous()
     assert page_indices.is_contiguous()
@@ -104,16 +161,16 @@ def gather_index_k_scale_prefix_into(
 
     _gather_index_k_scale_prefix_into_kernel[(seq_len,)](
         buf,
-        buf.view(torch.float32),
+        buf.view(_kpool_scale_dtype(pool)),
         page_indices,
         k_out,
         scale_out,
         PAGE_SIZE=pool.index_page_size,
         BUF_NUMEL_PER_PAGE=buf.shape[1],
         PRESHUFFLE_TILE=_preshuffle_tile(),
-        HEAD_DIM=INDEX_HEAD_DIM,
-        S_OFFSET_NBYTES_IN_PAGE=pool.index_page_size * INDEX_HEAD_DIM,
-        BLOCK_D=triton.next_power_of_2(INDEX_HEAD_DIM),
+        HEAD_DIM=key_bytes,
+        S_OFFSET_NBYTES_IN_PAGE=pool.index_page_size * key_bytes,
+        BLOCK_D=triton.next_power_of_2(key_bytes),
     )
 
 
@@ -439,6 +496,7 @@ def expand_pooled_groups_to_topk(
     kpool: int,
     page_table: torch.Tensor | None = None,
     topk_offsets: torch.Tensor | None = None,
+    page_table_row_index: torch.Tensor | None = None,
 ) -> torch.Tensor:
     assert group_ids.ndim == 2
     assert group_valid.shape == group_ids.shape
@@ -458,9 +516,19 @@ def expand_pooled_groups_to_topk(
 
     if page_table is not None:
         assert page_table.ndim == 2
-        assert page_table.shape[0] == group_ids.shape[0]
         safe_ids = token_ids.clamp(min=0, max=page_table.shape[1] - 1)
-        output = torch.gather(page_table, dim=1, index=safe_ids).to(torch.int32)
+        if page_table_row_index is None:
+            assert page_table.shape[0] == group_ids.shape[0]
+            output = torch.gather(page_table, dim=1, index=safe_ids).to(torch.int32)
+        else:
+            # Gather only the selected entries. Never expand the request's full
+            # page-table row once per query at long-context prefill shapes.
+            assert page_table_row_index.ndim == 1
+            assert page_table_row_index.shape[0] == group_ids.shape[0]
+            row_ids = (
+                page_table_row_index.to(torch.long).unsqueeze(1).expand_as(safe_ids)
+            )
+            output = page_table[row_ids, safe_ids].to(torch.int32)
     elif topk_offsets is not None:
         if topk_offsets.ndim == 2:
             assert topk_offsets.shape[1] == 1
@@ -480,6 +548,7 @@ def append_kpool_tail_to_topk(
     kpool: int,
     page_table: torch.Tensor | None = None,
     topk_offsets: torch.Tensor | None = None,
+    page_table_row_index: torch.Tensor | None = None,
 ) -> torch.Tensor:
     assert topk_result.dtype == torch.int32
     assert seq_lens.ndim == 1
@@ -516,6 +585,16 @@ def append_kpool_tail_to_topk(
         assert topk_offsets.ndim == 1
         has_topk_offsets = True
 
+    has_row_index = page_table_row_index is not None
+    if has_row_index:
+        assert page_table is not None
+        assert page_table_row_index.ndim == 1
+        assert page_table_row_index.shape[0] == topk_result.shape[0]
+        row_index = page_table_row_index.to(torch.int32)
+    else:
+        # Unused dummy argument keeps one kernel signature for both mappings.
+        row_index = seq_lens
+
     block_cols = triton.next_power_of_2(out_cols)
     _append_kpool_tail_to_topk_kernel[(rows,)](
         topk_result,
@@ -523,6 +602,7 @@ def append_kpool_tail_to_topk(
         pool_lens,
         page_table,
         topk_offsets,
+        row_index,
         out,
         topk_result.stride(0),
         topk_result.stride(1),
@@ -536,6 +616,7 @@ def append_kpool_tail_to_topk(
         POOL_SIZE=kpool,
         HAS_PAGE_TABLE=has_page_table,
         HAS_TOPK_OFFSETS=has_topk_offsets,
+        HAS_ROW_INDEX=has_row_index,
         BLOCK_COLS=block_cols,
     )
     return out
@@ -548,6 +629,7 @@ def _append_kpool_tail_to_topk_kernel(
     pool_lens_ptr,
     page_table_ptr,
     topk_offsets_ptr,
+    row_index_ptr,
     out_ptr,
     topk_stride_0,
     topk_stride_1,
@@ -561,6 +643,7 @@ def _append_kpool_tail_to_topk_kernel(
     POOL_SIZE: tl.constexpr,
     HAS_PAGE_TABLE: tl.constexpr,
     HAS_TOPK_OFFSETS: tl.constexpr,
+    HAS_ROW_INDEX: tl.constexpr,
     BLOCK_COLS: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -587,11 +670,14 @@ def _append_kpool_tail_to_topk_kernel(
     tail_value = tail_raw
     if HAS_PAGE_TABLE:
         safe_tail = tl.minimum(tl.maximum(tail_raw, 0), PAGE_TABLE_COLS - 1)
+        pt_row = row
+        if HAS_ROW_INDEX:
+            pt_row = tl.load(row_index_ptr + row).to(tl.int32)
         # Promote the row term before multiplication; 1M-context strides
         # overflow int32 around row 2048.
         tail_value = tl.load(
             page_table_ptr
-            + row.to(tl.int64) * page_table_stride_0
+            + pt_row.to(tl.int64) * page_table_stride_0
             + safe_tail * page_table_stride_1,
             mask=mask & is_tail,
             other=-1,
@@ -776,6 +862,236 @@ def _try_kpool_topk_v2(
     return None
 
 
+def _pad_kpool_topk_rows(
+    result: torch.Tensor, out_rows: Optional[int]
+) -> torch.Tensor:
+    if out_rows is None or out_rows == result.shape[0]:
+        return result
+    padded = torch.full(
+        (out_rows, result.shape[1]), -1, dtype=result.dtype, device=result.device
+    )
+    padded[: result.shape[0]] = result
+    return padded
+
+
+def _fused_kpool_group_selection_postprocess(
+    selected_groups: torch.Tensor,
+    *,
+    cols: int,
+    group_lengths: torch.Tensor,
+    topk: int,
+    kpool: int,
+    page_table: Optional[torch.Tensor],
+    page_table_row_index: Optional[torch.Tensor],
+    topk_offsets: Optional[torch.Tensor],
+    seq_lens: Optional[torch.Tensor],
+    out_rows: Optional[int],
+) -> torch.Tensor:
+    rows = selected_groups.shape[0]
+    out_rows = rows if out_rows is None else out_rows
+    out_cols = topk + (kpool - 1 if seq_lens is not None else 0)
+    out = selected_groups.new_empty((out_rows, out_cols), dtype=torch.int32)
+    if topk_offsets is not None and topk_offsets.ndim == 2:
+        topk_offsets = topk_offsets.squeeze(1)
+
+    page_table_arg = selected_groups if page_table is None else page_table
+    seq_lens_arg = group_lengths if seq_lens is None else seq_lens
+    offsets_arg = group_lengths if topk_offsets is None else topk_offsets
+    row_index_arg = (
+        group_lengths if page_table_row_index is None else page_table_row_index
+    )
+    _fused_kpool_group_selection_postprocess_kernel[(out_rows,)](
+        selected_groups,
+        group_lengths,
+        seq_lens_arg,
+        page_table_arg,
+        offsets_arg,
+        row_index_arg,
+        out,
+        selected_groups.stride(0),
+        selected_groups.stride(1),
+        page_table_arg.stride(0),
+        page_table_arg.stride(1),
+        out.stride(0),
+        out.stride(1),
+        cols,
+        rows,
+        page_table_arg.shape[1],
+        TOPK=topk,
+        OUT_COLS=out_cols,
+        POOL_SIZE=kpool,
+        HAS_PAGE_TABLE=page_table is not None,
+        HAS_TOPK_OFFSETS=topk_offsets is not None,
+        HAS_ROW_INDEX=page_table_row_index is not None,
+        HAS_SEQ_LENS=seq_lens is not None,
+        BLOCK_COLS=triton.next_power_of_2(out_cols),
+    )
+    return out
+
+
+@triton.jit
+def _fused_kpool_group_selection_postprocess_kernel(
+    selected_groups_ptr,
+    group_lengths_ptr,
+    seq_lens_ptr,
+    page_table_ptr,
+    topk_offsets_ptr,
+    row_index_ptr,
+    out_ptr,
+    selected_stride_0,
+    selected_stride_1,
+    page_table_stride_0,
+    page_table_stride_1,
+    out_stride_0,
+    out_stride_1,
+    cols,
+    rows,
+    page_table_cols,
+    TOPK: tl.constexpr,
+    OUT_COLS: tl.constexpr,
+    POOL_SIZE: tl.constexpr,
+    HAS_PAGE_TABLE: tl.constexpr,
+    HAS_TOPK_OFFSETS: tl.constexpr,
+    HAS_ROW_INDEX: tl.constexpr,
+    HAS_SEQ_LENS: tl.constexpr,
+    BLOCK_COLS: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    out_cols = tl.arange(0, BLOCK_COLS)
+    out_mask = out_cols < OUT_COLS
+    row_valid = row < rows
+    length = tl.load(group_lengths_ptr + row, mask=row_valid, other=0).to(tl.int32)
+    length = tl.minimum(tl.maximum(length, 0), cols)
+    history_len = tl.minimum(length * POOL_SIZE, TOPK)
+    history_limit = history_len if HAS_SEQ_LENS else TOPK
+
+    group_rank = out_cols // POOL_SIZE
+    slot = out_cols % POOL_SIZE
+    is_history = out_mask & row_valid & (out_cols < history_limit)
+    group_id = tl.load(
+        selected_groups_ptr + row * selected_stride_0 + group_rank * selected_stride_1,
+        mask=is_history,
+        other=-1,
+    )
+    group_valid = is_history & (group_id >= 0) & (group_id < length)
+    raw_token = group_id * POOL_SIZE + slot
+    safe_token = tl.minimum(tl.maximum(raw_token, 0), page_table_cols - 1)
+    page_row = row
+    if HAS_ROW_INDEX:
+        page_row = tl.load(row_index_ptr + row, mask=row_valid, other=0).to(tl.int64)
+
+    history_value = raw_token
+    if HAS_PAGE_TABLE:
+        history_value = tl.load(
+            page_table_ptr
+            + page_row * page_table_stride_0
+            + safe_token * page_table_stride_1,
+            mask=group_valid,
+            other=-1,
+        ).to(tl.int32)
+    if HAS_TOPK_OFFSETS:
+        offset = tl.load(topk_offsets_ptr + row, mask=row_valid, other=0)
+        history_value = raw_token + offset
+
+    seq_len = tl.load(seq_lens_ptr + row, mask=row_valid, other=0).to(tl.int32)
+    tail_count = seq_len % POOL_SIZE if HAS_SEQ_LENS else 0
+    tail_offset = out_cols - history_len
+    is_tail = out_mask & row_valid & (tail_offset >= 0) & (tail_offset < tail_count)
+    tail_raw = length * POOL_SIZE + tail_offset
+    safe_tail = tl.minimum(tl.maximum(tail_raw, 0), page_table_cols - 1)
+    tail_value = tail_raw
+    if HAS_PAGE_TABLE:
+        tail_value = tl.load(
+            page_table_ptr
+            + page_row * page_table_stride_0
+            + safe_tail * page_table_stride_1,
+            mask=is_tail,
+            other=-1,
+        ).to(tl.int32)
+    if HAS_TOPK_OFFSETS:
+        offset = tl.load(topk_offsets_ptr + row, mask=row_valid, other=0)
+        tail_value = tail_raw + offset
+
+    value = tl.where(group_valid, history_value, -1)
+    value = tl.where(is_tail, tail_value, value)
+    tl.store(out_ptr + row * out_stride_0 + out_cols * out_stride_1, value, mask=out_mask)
+
+
+def _finish_kpool_group_selection(
+    selected_groups: torch.Tensor,
+    *,
+    cols: int,
+    group_lengths: torch.Tensor,
+    group_topk: int,
+    topk: int,
+    kpool: int,
+    page_table: Optional[torch.Tensor],
+    page_table_row_index: Optional[torch.Tensor],
+    topk_offsets: Optional[torch.Tensor],
+    seq_lens: Optional[torch.Tensor],
+    out_rows: Optional[int],
+    fuse_postprocess: bool = False,
+) -> torch.Tensor:
+    """Expand pool ids, append the unclosed tail and map physical positions."""
+    assert selected_groups.shape == (group_lengths.shape[0], group_topk)
+    if fuse_postprocess:
+        return _fused_kpool_group_selection_postprocess(
+            selected_groups,
+            cols=cols,
+            group_lengths=group_lengths,
+            topk=topk,
+            kpool=kpool,
+            page_table=page_table,
+            page_table_row_index=page_table_row_index,
+            topk_offsets=topk_offsets,
+            seq_lens=seq_lens,
+            out_rows=out_rows,
+        )
+    lengths32 = group_lengths.to(torch.int32)
+    valid_lengths = lengths32.clamp(min=0, max=cols)
+    # Packed windows produce a valid prefix. Native BF16 restored-global rows
+    # can instead contain -inf holes before row_starts; after DeepSelect's
+    # negative output offset those holes are negative (or beyond the window).
+    # Validate IDs, not output ranks: DeepSelect is unordered and a valid group
+    # need not appear in the first `group_lengths` positions of a short row.
+    group_valid = (selected_groups >= 0) & (
+        selected_groups < valid_lengths.unsqueeze(1)
+    )
+    expanded = expand_pooled_groups_to_topk(
+        selected_groups.contiguous(),
+        group_valid,
+        topk=topk,
+        kpool=kpool,
+        page_table=page_table,
+        topk_offsets=topk_offsets,
+        page_table_row_index=page_table_row_index,
+    )
+    if seq_lens is None:
+        result = expanded
+    else:
+        result = append_kpool_tail_to_topk(
+            expanded,
+            seq_lens=seq_lens,
+            pool_lens=group_lengths,
+            kpool=kpool,
+            page_table=page_table,
+            topk_offsets=topk_offsets,
+            page_table_row_index=page_table_row_index,
+        )
+    return _pad_kpool_topk_rows(result, out_rows)
+
+
+def _kpool_scores_for_fallback(logits: torch.Tensor) -> torch.Tensor:
+    """Upcast predicted-but-unserved BF16 scores for every legacy fallback."""
+    if logits.dtype is torch.float32:
+        return logits
+    _log_kpool_route_once(
+        "DeepSelect did not take bfloat16 pooled scores "
+        f"(rows={logits.shape[0]} cols={logits.shape[1]})"
+    )
+    return logits.to(torch.float32)
+
+
 def topk_from_pooled_history_logits(
     logits: torch.Tensor,
     group_lengths: torch.Tensor,
@@ -797,6 +1113,7 @@ def topk_from_pooled_history_logits(
     assert out_rows is None or out_rows >= logits.shape[0]
     assert page_table_row_index is None or page_table is not None
 
+    _, cols = logits.shape
     group_topk = history_group_budget_for_topk(topk, kpool)
     if topk_offsets is not None and topk_offsets.ndim == 2:
         assert topk_offsets.shape[1] == 1
@@ -808,12 +1125,54 @@ def topk_from_pooled_history_logits(
             f"(128, 160, 192, 224, 256, 512, 2048), got {group_topk} "
             f"(topk={topk}, kpool={kpool})."
         )
-    if not logits.is_cuda or logits.dtype != torch.float32:
+    if not logits.is_cuda or logits.dtype not in (torch.float32, torch.bfloat16):
         raise NotImplementedError(
-            "index_kpool topk requires CUDA float32 logits; PyTorch topk fallback "
-            f"is disabled. Got device={logits.device}, dtype={logits.dtype}."
+            "index_kpool topk requires CUDA float32 or bfloat16 logits; PyTorch "
+            f"topk fallback is disabled. Got device={logits.device}, "
+            f"dtype={logits.dtype}."
         )
 
+    if group_topk in (128, 160, 192, 224, 256, 512):
+        serve_this_call = True
+        if page_table_row_index is not None and (
+            page_table_row_index.shape[0] != logits.shape[0]
+        ):
+            _log_kpool_route_once(
+                "page_table_row_index rows "
+                f"{page_table_row_index.shape[0]} != logits rows {logits.shape[0]}"
+            )
+            serve_this_call = False
+
+        if serve_this_call:
+            from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
+                deepselect_kpool_group_ids,
+            )
+
+            group_ids = deepselect_kpool_group_ids(
+                logits=logits,
+                group_lengths=group_lengths,
+                group_topk=group_topk,
+                row_starts=row_starts,
+            )
+            if group_ids is not None:
+                return _finish_kpool_group_selection(
+                    group_ids,
+                    cols=cols,
+                    group_lengths=group_lengths,
+                    group_topk=group_topk,
+                    topk=topk,
+                    kpool=kpool,
+                    page_table=page_table,
+                    page_table_row_index=page_table_row_index,
+                    topk_offsets=topk_offsets,
+                    seq_lens=seq_lens,
+                    out_rows=out_rows,
+                    fuse_postprocess=True,
+                )
+
+    # BF16 is produced only for a predicted DeepSelect takeover. If any runtime
+    # condition defeats that prediction, all incumbents retain their FP32 ABI.
+    logits = _kpool_scores_for_fallback(logits)
     v2_result = _try_kpool_topk_v2(
         logits=logits,
         group_lengths=group_lengths,
@@ -846,13 +1205,7 @@ def topk_from_pooled_history_logits(
             seq_lens=seq_lens.to(torch.int32) if seq_lens is not None else None,
             page_table_row_index=page_table_row_index,
         )
-        if out_rows is None or out_rows == result.shape[0]:
-            return result
-        padded = torch.full(
-            (out_rows, result.shape[1]), -1, dtype=result.dtype, device=result.device
-        )
-        padded[: result.shape[0]] = result
-        return padded
+        return _pad_kpool_topk_rows(result, out_rows)
 
     return _kpool_topk_unfused(
         logits=logits,
@@ -896,39 +1249,19 @@ def _kpool_topk_unfused(
         row_starts=row_starts,
     )
 
-    rank = torch.arange(group_topk, device=logits.device, dtype=torch.int32)
-    max_valid_groups = min(logits.shape[1], group_topk)
-    valid_counts = torch.minimum(
-        group_lengths.to(torch.int32),
-        torch.full_like(group_lengths.to(torch.int32), max_valid_groups),
-    )
-    group_valid = rank.unsqueeze(0) < valid_counts.unsqueeze(1)
-    expanded = expand_pooled_groups_to_topk(
-        selected_groups.contiguous(),
-        group_valid,
+    return _finish_kpool_group_selection(
+        selected_groups,
+        cols=logits.shape[1],
+        group_lengths=group_lengths,
+        group_topk=group_topk,
         topk=topk,
         kpool=kpool,
         page_table=page_table,
+        page_table_row_index=None,
         topk_offsets=topk_offsets,
+        seq_lens=seq_lens,
+        out_rows=out_rows,
     )
-    if seq_lens is None:
-        result = expanded
-    else:
-        result = append_kpool_tail_to_topk(
-            expanded,
-            seq_lens=seq_lens,
-            pool_lens=group_lengths,
-            kpool=kpool,
-            page_table=page_table,
-            topk_offsets=topk_offsets,
-        )
-    if out_rows is None or out_rows == result.shape[0]:
-        return result
-    padded = torch.full(
-        (out_rows, result.shape[1]), -1, dtype=result.dtype, device=result.device
-    )
-    padded[: result.shape[0]] = result
-    return padded
 
 
 def kpool_softmax_rotate_write_cache(
@@ -970,32 +1303,32 @@ def kpool_softmax_rotate_write_cache(
         has_write_mask = True
 
     # PPU int8: PPU 1.0/1.1 cannot store fp8 index-K; the pool keeps the same
-    # 1-byte layout, only the dtype interpretation changes.
+    # 1-byte layout, only the dtype interpretation changes. MXFP4 owns a
+    # distinct packed 68-byte layout selected by the actual pool.
+    use_fp4 = _kpool_uses_fp4_cache(pool)
     quant_int8 = _kpool_quant_int8()
-    k_dtype = torch.int8 if quant_int8 else torch.float8_e4m3fn
+    k_dtype = _kpool_cache_dtype(pool)
+    scale_dtype = _kpool_scale_dtype(pool)
+    key_bytes = _kpool_key_bytes(pool)
 
     if slot_k.shape[0] == 0:
         if return_compressed:
             return (
                 torch.empty(
-                    (0, slot_k.shape[2]),
-                    dtype=k_dtype,  # PPU int8: was torch.float8_e4m3fn
-                    device=slot_k.device,
+                    (0, key_bytes), dtype=k_dtype, device=slot_k.device
                 ),
-                torch.empty((0,), dtype=torch.float32, device=slot_k.device),
+                torch.empty((0,), dtype=scale_dtype, device=slot_k.device),
             )
         return None
 
     buf_fp8 = buf.view(k_dtype)  # PPU int8: was buf.view(torch.float8_e4m3fn)
-    buf_fp32 = buf.view(torch.float32)
+    buf_fp32 = buf.view(scale_dtype)
     if return_compressed:
         compressed_k = torch.empty(
-            (slot_k.shape[0], slot_k.shape[2]),
-            dtype=k_dtype,  # PPU int8: was torch.float8_e4m3fn
-            device=slot_k.device,
+            (slot_k.shape[0], key_bytes), dtype=k_dtype, device=slot_k.device
         )
         compressed_scale = torch.empty(
-            (slot_k.shape[0],), dtype=torch.float32, device=slot_k.device
+            (slot_k.shape[0],), dtype=scale_dtype, device=slot_k.device
         )
     else:
         compressed_k = buf_fp8
@@ -1020,8 +1353,9 @@ def kpool_softmax_rotate_write_cache(
         PRESHUFFLE_TILE=_preshuffle_tile(),
         POOL_SIZE=slot_k.shape[1],
         HEAD_DIM=slot_k.shape[2],
-        S_OFFSET_NBYTES_IN_PAGE=pool.index_page_size * pool.index_head_dim,
+        S_OFFSET_NBYTES_IN_PAGE=pool.index_page_size * key_bytes,
         ROUND_SCALE=round_scale,
+        USE_FP4=use_fp4,
         # PPU int8: select the int8 quantization branch in the kernel
         QUANT_INT8=quant_int8,
         HAS_WRITE_MASK=has_write_mask,
@@ -1087,10 +1421,10 @@ def kpool_decode_update_and_maybe_write_cache(
     assert block_tables.shape[0] >= batch
 
     # PPU int8: PPU 1.0/1.1 cannot store fp8 index-K; view as int8 instead.
+    use_fp4 = _kpool_uses_fp4_cache(pool)
     quant_int8 = _kpool_quant_int8()
-    k_dtype = torch.int8 if quant_int8 else torch.float8_e4m3fn
-    buf_fp8 = buf.view(k_dtype)  # PPU int8: was buf.view(torch.float8_e4m3fn)
-    buf_fp32 = buf.view(torch.float32)
+    buf_fp8 = buf.view(_kpool_cache_dtype(pool))
+    buf_fp32 = buf.view(_kpool_scale_dtype(pool))
     _kpool_decode_update_and_maybe_write_cache_kernel[(batch,)](
         buf_fp8,
         buf_fp32,
@@ -1121,8 +1455,9 @@ def kpool_decode_update_and_maybe_write_cache(
         TAIL_SIZE=tail_k.shape[1],
         HEAD_DIM=tail_k.shape[2],
         BLOCK_TABLE_COLS=block_tables.shape[1],
-        S_OFFSET_NBYTES_IN_PAGE=pool.index_page_size * pool.index_head_dim,
+        S_OFFSET_NBYTES_IN_PAGE=pool.index_page_size * _kpool_key_bytes(pool),
         ROUND_SCALE=round_scale,
+        USE_FP4=use_fp4,
         # PPU int8: select the int8 quantization branch in the kernel
         QUANT_INT8=quant_int8,
         BLOCK_D=triton.next_power_of_2(tail_k.shape[2]),
@@ -1175,6 +1510,7 @@ def _kpool_softmax_rotate_write_cache_kernel(
     S_OFFSET_NBYTES_IN_PAGE: tl.constexpr,
     PRESHUFFLE_TILE: tl.constexpr,
     ROUND_SCALE: tl.constexpr,
+    USE_FP4: tl.constexpr,
     # PPU int8: quantize to int8 (q_max 127) instead of fp8 (q_max 448)
     QUANT_INT8: tl.constexpr,
     HAS_WRITE_MASK: tl.constexpr,
@@ -1231,6 +1567,25 @@ def _kpool_softmax_rotate_write_cache_kernel(
     x = acc / denom
     x = tl.where(do_write, x, 0.0).to(tl.bfloat16).to(tl.float32)
     x = _hadamard128(x).to(tl.bfloat16).to(tl.float32)
+
+    if USE_FP4:
+        packed, packed_scale = _quantize_mxfp4_row(x)
+        if WRITE_CACHE:
+            loc = tl.load(loc_ptr + row, mask=do_write, other=0)
+            _store_mxfp4_kpool_row(
+                buf_fp8_ptr,
+                buf_fp32_ptr,
+                loc,
+                packed,
+                packed_scale,
+                BUF_NUMEL_PER_PAGE,
+                PAGE_SIZE,
+                do_write,
+            )
+        if RETURN_COMPRESSED:
+            tl.store(compressed_k_ptr + row * 64 + tl.arange(0, 64), packed)
+            tl.store(compressed_scale_ptr + row, packed_scale)
+        return
 
     # PPU int8: was fp8_min = -448.0 / fp8_max = 448.0 for the fp8 path.
     if QUANT_INT8:
@@ -1317,6 +1672,7 @@ def _kpool_decode_update_and_maybe_write_cache_kernel(
     S_OFFSET_NBYTES_IN_PAGE: tl.constexpr,
     PRESHUFFLE_TILE: tl.constexpr,
     ROUND_SCALE: tl.constexpr,
+    USE_FP4: tl.constexpr,
     # PPU int8: quantize to int8 (q_max 127) instead of fp8 (q_max 448)
     QUANT_INT8: tl.constexpr,
     BLOCK_D: tl.constexpr,
@@ -1452,8 +1808,22 @@ def _kpool_decode_update_and_maybe_write_cache_kernel(
             + loc_token_offset_in_page
         )
 
-        tl.store(buf_fp8_ptr + out_k_offsets, quantized, mask=dim_mask)
-        tl.store(buf_fp32_ptr + out_s_offset, scale)
+        if USE_FP4:
+            packed, packed_scale = _quantize_mxfp4_row(x)
+            loc = loc_page_index * INDEX_PAGE_SIZE + loc_token_offset_in_page
+            _store_mxfp4_kpool_row(
+                buf_fp8_ptr,
+                buf_fp32_ptr,
+                loc,
+                packed,
+                packed_scale,
+                BUF_NUMEL_PER_PAGE,
+                INDEX_PAGE_SIZE,
+                True,
+            )
+        else:
+            tl.store(buf_fp8_ptr + out_k_offsets, quantized, mask=dim_mask)
+            tl.store(buf_fp32_ptr + out_s_offset, scale)
 
     tail_k_offset = req * tail_k_stride_0 + phys_slot * tail_k_stride_1 + offs
     tail_score_offset = (
@@ -1465,8 +1835,18 @@ def _kpool_decode_update_and_maybe_write_cache_kernel(
 
 
 @triton.jit
+def _hadamard_quantize_mxfp4(acc, denom):
+    x = (acc / denom).to(tl.bfloat16).to(tl.float32)
+    x = _hadamard128(x).to(tl.bfloat16).to(tl.float32)
+    return _quantize_mxfp4_row(x)
+
+
+@triton.jit
 def _hadamard_quantize_fp8(
-    acc, denom, ROUND_SCALE: tl.constexpr, QUANT_INT8: tl.constexpr
+    acc,
+    denom,
+    ROUND_SCALE: tl.constexpr,
+    QUANT_INT8: tl.constexpr,
 ):
     x = (acc / denom).to(tl.bfloat16).to(tl.float32)
     x = _hadamard128(x).to(tl.bfloat16).to(tl.float32)
@@ -1516,6 +1896,7 @@ def _kpool_assemble_softmax_rotate_write_cache_kernel(
     S_OFFSET_NBYTES_IN_PAGE: tl.constexpr,
     PRESHUFFLE_TILE: tl.constexpr,
     ROUND_SCALE: tl.constexpr,
+    USE_FP4: tl.constexpr,
     # PPU int8: quantize to int8 (q_max 127) instead of fp8 (q_max 448)
     QUANT_INT8: tl.constexpr,
     HAS_WRITE_MASK: tl.constexpr,
@@ -1559,8 +1940,6 @@ def _kpool_assemble_softmax_rotate_write_cache_kernel(
         acc = acc * rescale + k * prob
         m = new_m
 
-    quantized, scale = _hadamard_quantize_fp8(acc, denom, ROUND_SCALE, QUANT_INT8)
-
     loc = tl.load(loc_ptr + row)
     loc_page_index = loc // INDEX_PAGE_SIZE
     loc_token_offset_in_page = loc % INDEX_PAGE_SIZE
@@ -1578,8 +1957,22 @@ def _kpool_assemble_softmax_rotate_write_cache_kernel(
         + loc_token_offset_in_page
     )
 
-    tl.store(buf_fp8_ptr + out_k_offsets, quantized, mask=mask)
-    tl.store(buf_fp32_ptr + out_s_offset, scale)
+    if USE_FP4:
+        quantized, scale = _hadamard_quantize_mxfp4(acc, denom)
+        _store_mxfp4_kpool_row(
+            buf_fp8_ptr,
+            buf_fp32_ptr,
+            loc,
+            quantized,
+            scale,
+            BUF_NUMEL_PER_PAGE,
+            INDEX_PAGE_SIZE,
+            True,
+        )
+    else:
+        quantized, scale = _hadamard_quantize_fp8(acc, denom, ROUND_SCALE, QUANT_INT8)
+        tl.store(buf_fp8_ptr + out_k_offsets, quantized, mask=mask)
+        tl.store(buf_fp32_ptr + out_s_offset, scale)
 
 
 def kpool_assemble_softmax_rotate_write_cache(
@@ -1615,10 +2008,10 @@ def kpool_assemble_softmax_rotate_write_cache(
         has_write_mask = True
 
     # PPU int8: PPU 1.0/1.1 cannot store fp8 index-K; view as int8 instead.
+    use_fp4 = _kpool_uses_fp4_cache(pool)
     quant_int8 = _kpool_quant_int8()
-    k_dtype = torch.int8 if quant_int8 else torch.float8_e4m3fn
-    buf_fp8 = buf.view(k_dtype)  # PPU int8: was buf.view(torch.float8_e4m3fn)
-    buf_fp32 = buf.view(torch.float32)
+    buf_fp8 = buf.view(_kpool_cache_dtype(pool))
+    buf_fp32 = buf.view(_kpool_scale_dtype(pool))
     index_page_size = pool.index_page_size
 
     _kpool_assemble_softmax_rotate_write_cache_kernel[(n_pools,)](
@@ -1644,8 +2037,9 @@ def kpool_assemble_softmax_rotate_write_cache(
         POOL_SIZE=kpool,
         TAIL_SIZE=tail_k.shape[1],
         HEAD_DIM=INDEX_HEAD_DIM,
-        S_OFFSET_NBYTES_IN_PAGE=index_page_size * INDEX_HEAD_DIM,
+        S_OFFSET_NBYTES_IN_PAGE=index_page_size * _kpool_key_bytes(pool),
         ROUND_SCALE=round_scale,
+        USE_FP4=use_fp4,
         # PPU int8: select the int8 quantization branch in the kernel
         QUANT_INT8=quant_int8,
         HAS_WRITE_MASK=has_write_mask,
@@ -1765,6 +2159,7 @@ def _kpool_write_tail_and_maybe_compress_kernel(
     S_OFFSET_NBYTES_IN_PAGE: tl.constexpr,
     PRESHUFFLE_TILE: tl.constexpr,
     ROUND_SCALE: tl.constexpr,
+    USE_FP4: tl.constexpr,
     # PPU int8: quantize to int8 (q_max 127) instead of fp8 (q_max 448)
     QUANT_INT8: tl.constexpr,
     HAS_EFFECTIVE_N: tl.constexpr,
@@ -1826,9 +2221,6 @@ def _kpool_write_tail_and_maybe_compress_kernel(
                 acc = acc * rescale + k_ld * prob
                 m = new_m
 
-            quantized, scale = _hadamard_quantize_fp8(
-                acc, denom, ROUND_SCALE, QUANT_INT8
-            )
             loc = tl.load(write_loc_ptr + b * write_loc_stride_0 + p)
             loc_page_index = loc // INDEX_PAGE_SIZE
             loc_token_offset_in_page = loc % INDEX_PAGE_SIZE
@@ -1845,8 +2237,24 @@ def _kpool_write_tail_and_maybe_compress_kernel(
                 + S_OFFSET_NBYTES_IN_PAGE // 4
                 + loc_token_offset_in_page
             )
-            tl.store(buf_fp8_ptr + out_k_offsets, quantized, mask=dim_mask)
-            tl.store(buf_fp32_ptr + out_s_offset, scale)
+            if USE_FP4:
+                quantized, scale = _hadamard_quantize_mxfp4(acc, denom)
+                _store_mxfp4_kpool_row(
+                    buf_fp8_ptr,
+                    buf_fp32_ptr,
+                    loc,
+                    quantized,
+                    scale,
+                    BUF_NUMEL_PER_PAGE,
+                    INDEX_PAGE_SIZE,
+                    True,
+                )
+            else:
+                quantized, scale = _hadamard_quantize_fp8(
+                    acc, denom, ROUND_SCALE, QUANT_INT8
+                )
+                tl.store(buf_fp8_ptr + out_k_offsets, quantized, mask=dim_mask)
+                tl.store(buf_fp32_ptr + out_s_offset, scale)
 
 
 def kpool_write_tail_and_maybe_compress(
@@ -1910,10 +2318,10 @@ def kpool_write_tail_and_maybe_compress(
 
     index_page_size = pool.index_page_size
     # PPU int8: PPU 1.0/1.1 cannot store fp8 index-K; view as int8 instead.
+    use_fp4 = _kpool_uses_fp4_cache(pool)
     quant_int8 = _kpool_quant_int8()
-    k_dtype = torch.int8 if quant_int8 else torch.float8_e4m3fn
-    buf_fp8 = buf.view(k_dtype)  # PPU int8: was buf.view(torch.float8_e4m3fn)
-    buf_fp32 = buf.view(torch.float32)
+    buf_fp8 = buf.view(_kpool_cache_dtype(pool))
+    buf_fp32 = buf.view(_kpool_scale_dtype(pool))
     _kpool_write_tail_and_maybe_compress_kernel[(bs,)](
         key,
         score,
@@ -1942,8 +2350,9 @@ def kpool_write_tail_and_maybe_compress(
         INDEX_PAGE_SIZE=index_page_size,
         BUF_NUMEL_PER_PAGE=buf.shape[1],
         PRESHUFFLE_TILE=_preshuffle_tile(),
-        S_OFFSET_NBYTES_IN_PAGE=index_page_size * pool.index_head_dim,
+        S_OFFSET_NBYTES_IN_PAGE=index_page_size * _kpool_key_bytes(pool),
         ROUND_SCALE=round_scale,
+        USE_FP4=use_fp4,
         # PPU int8: select the int8 quantization branch in the kernel
         QUANT_INT8=quant_int8,
         HAS_EFFECTIVE_N=effective_n_per_batch is not None,

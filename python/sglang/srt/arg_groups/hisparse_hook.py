@@ -123,12 +123,17 @@ def validate_hisparse_hicache(
         return
 
     unsupported = []
-    if cfg.disaggregation_mode != "decode":
+    if cfg.disaggregation_mode not in ("decode", "null"):
         unsupported.append("non-decode instances")
-    if not cfg.disaggregation_decode_enable_radix_cache:
-        unsupported.append("decode without --disaggregation-decode-enable-radix-cache")
-    if cfg.disaggregation_transfer_backend != "mooncake":
-        unsupported.append("non-Mooncake transfer")
+    if cfg.disaggregation_mode == "decode":
+        if not cfg.disaggregation_decode_enable_radix_cache:
+            unsupported.append(
+                "decode without --disaggregation-decode-enable-radix-cache"
+            )
+        if cfg.disaggregation_transfer_backend != "mooncake":
+            unsupported.append("non-Mooncake transfer")
+    elif cfg.disaggregation_mode == "null" and cfg.disable_radix_cache:
+        unsupported.append("standalone decode without radix cache")
     if cfg.hicache_host_memory_mode != "cache":
         unsupported.append("non-cache host memory")
     if cfg.hicache_write_policy != "write_through":

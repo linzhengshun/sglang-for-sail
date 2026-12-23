@@ -413,16 +413,25 @@ class PrefillBootstrapQueue:
         transfer_draft_cache = (
             not layer_shard_enabled or layer_shard_rank == layer_shard_size - 1
         )
+        hybrid_layer_shard = (
+            layer_shard_enabled
+            and getattr(self.token_to_kv_pool, "full_attention_layer_id_mapping", None)
+            is not None
+        )
         kv_args.prefill_start_layer = (
-            getattr(
-                self.token_to_kv_pool,
-                "layer_shard_start",
-                self.token_to_kv_pool.start_layer,
-            )
-            if layer_shard_enabled
-            else _transfer_start_layer(
-                pool=self.token_to_kv_pool,
-                hf_text_config=self.scheduler.model_config.hf_text_config,
+            0
+            if hybrid_layer_shard
+            else (
+                getattr(
+                    self.token_to_kv_pool,
+                    "layer_shard_start",
+                    self.token_to_kv_pool.start_layer,
+                )
+                if layer_shard_enabled
+                else _transfer_start_layer(
+                    pool=self.token_to_kv_pool,
+                    hf_text_config=self.scheduler.model_config.hf_text_config,
+                )
             )
         )
         storage = kv_storage_of(
@@ -436,9 +445,13 @@ class PrefillBootstrapQueue:
         )
         kv_data_ptrs, kv_data_lens, kv_item_lens = get_kv_transfer_buf_infos(storage)
         kv_args.prefill_end_layer = (
-            kv_args.prefill_start_layer + len(kv_data_ptrs)
-            if layer_shard_enabled
-            else getattr(self.token_to_kv_pool, "end_layer", None)
+            len(self.token_to_kv_pool.full_attention_layer_id_mapping)
+            if hybrid_layer_shard
+            else (
+                kv_args.prefill_start_layer + len(kv_data_ptrs)
+                if layer_shard_enabled
+                else getattr(self.token_to_kv_pool, "end_layer", None)
+            )
         )
 
         draft_kv_pool = (

@@ -28,29 +28,41 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_mode import ForwardMode
 
 
-_RAGGED_SCRATCH_K_U8: Optional[torch.Tensor] = None
-_RAGGED_SCRATCH_K_SCALE: Optional[torch.Tensor] = None
+# Each pool owns its ragged gather storage. Target and draft workers may execute
+# with the same layout on one device, so a single device-global buffer is not a
+# valid reuse domain. Holding the pool in the value also prevents id reuse.
+_RAGGED_SCRATCH_BY_POOL: dict[int, tuple[object, torch.Tensor, torch.Tensor]] = {}
 
 
 def _get_ragged_scratch(
-    total_k_rows: int, device: torch.device
+    total_k_rows: int,
+    device: torch.device,
+    *,
+    token_to_kv_pool=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    global _RAGGED_SCRATCH_K_U8, _RAGGED_SCRATCH_K_SCALE
-    cur = _RAGGED_SCRATCH_K_U8
+    use_fp4 = bool(getattr(token_to_kv_pool, "use_fp4_indexer", False))
+    key_bytes = INDEX_HEAD_DIM // 2 if use_fp4 else INDEX_HEAD_DIM
+    scale_dtype = torch.int32 if use_fp4 else torch.float32
+    key = id(token_to_kv_pool)
+    entry = _RAGGED_SCRATCH_BY_POOL.get(key)
+    cur = entry[1] if entry is not None else None
     grow = (
         cur is None
         or cur.device.type != device.type
         or (device.index is not None and cur.device.index != device.index)
         or cur.shape[0] < total_k_rows
+        or cur.shape[1] != key_bytes
+        or entry[2].dtype != scale_dtype
     )
     if grow:
-        _RAGGED_SCRATCH_K_U8 = torch.empty(
-            (total_k_rows, INDEX_HEAD_DIM), dtype=torch.uint8, device=device
+        cur = torch.empty(
+            (total_k_rows, key_bytes), dtype=torch.uint8, device=device
         )
-        _RAGGED_SCRATCH_K_SCALE = torch.empty(
-            (total_k_rows,), dtype=torch.float32, device=device
-        )
-    return _RAGGED_SCRATCH_K_U8[:total_k_rows], _RAGGED_SCRATCH_K_SCALE[:total_k_rows]
+        scale = torch.empty((total_k_rows,), dtype=scale_dtype, device=device)
+        _RAGGED_SCRATCH_BY_POOL[key] = (token_to_kv_pool, cur, scale)
+    else:
+        scale = entry[2]
+    return cur[:total_k_rows], scale[:total_k_rows]
 
 
 @dataclass(frozen=True)
@@ -397,6 +409,7 @@ def _kpool_plan_to_gpu(
     kpool: int,
     index_page_size: int,
     topk_transform_method: TopkTransformMethod,
+    token_to_kv_pool=None,
 ) -> KPoolExtendPlan:
     from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 
@@ -536,7 +549,9 @@ def _kpool_plan_to_gpu(
         ragged_paged_page_table = req_to_token
 
     if ragged_total_k_rows > 0:
-        ragged_k_u8, ragged_k_scale = _get_ragged_scratch(ragged_total_k_rows, device)
+        ragged_k_u8, ragged_k_scale = _get_ragged_scratch(
+            ragged_total_k_rows, device, token_to_kv_pool=token_to_kv_pool
+        )
     else:
         ragged_k_u8 = None
         ragged_k_scale = None
@@ -613,6 +628,7 @@ def init_kpool_extend_metadata(
     local_seq_lens_cpu: Optional[List[int]] = None,
     local_req_pool_indices: Optional[torch.Tensor] = None,
     build_ragged_metadata: bool = True,
+    token_to_kv_pool=None,
 ) -> DSAMetadata:
     mode = forward_batch.forward_mode
     is_extend_like = mode.is_extend_without_speculative() or mode.is_draft_extend_v2()
@@ -650,6 +666,7 @@ def init_kpool_extend_metadata(
             kpool,
             index_page_size,
             topk_transform_method,
+            token_to_kv_pool=token_to_kv_pool,
         )
     else:
         plan = _kpool_plan_to_npu(cpu, full_real_page_table, kpool, index_page_size)

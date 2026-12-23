@@ -1395,6 +1395,8 @@ class Scheduler(
             kvcache=model_runner.token_to_kv_pool_allocator.get_kvcache(),
             page_size=self.page_size,
             mtp_draft_device_pools=model_runner.mtp_draft_device_pools,
+            mtp_draft_mamba_pools=model_runner.mtp_draft_mamba_pools,
+            state_slots_allocator=model_runner.token_to_kv_pool_allocator.state_slots,
         )
         model_runner.shared_hisparse_hicache_group = group
         model_runner.maybe_init_hisparse_coordinator(host_pool_group=group)

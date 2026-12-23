@@ -1,10 +1,10 @@
 from __future__ import annotations
 
+import functools
+import inspect
 import logging
 from enum import Enum, IntEnum, auto
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
-
-import functools
 
 import torch
 
@@ -22,6 +22,7 @@ _FLASHINFER_TIE_BREAK_VALUES = {
 
 
 _DEEPSELECT_DECODE_HIT = "__deepselect_decode_hit__"
+_DEEPSELECT_KPOOL_HIT = "__deepselect_kpool_hit__"
 # Rows the decode fusion serves: PAGED calls with fewer rows than this are
 # decode-shaped and fall through to the fused wheel route.
 _DECODE_PAGED_MAX_ROWS = 512
@@ -775,6 +776,114 @@ def _deepselect_available() -> bool:
                 "the dsv4 prefill kernel"
             )
     return _DEEPSELECT_AVAILABLE
+
+
+@functools.cache
+def _emits_bf16_logits(fn: object) -> bool:
+    """Whether this DeepGEMM build accepts the optional logits_dtype keyword."""
+    try:
+        return "logits_dtype" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return "logits_dtype" in (getattr(fn, "__doc__", "") or "")
+
+
+def kpool_bf16_scoring_supported(fn: object) -> bool:
+    """Probe BF16 output support without calling the scoring kernel."""
+    return _emits_bf16_logits(fn)
+
+
+def kpool_deepselect_will_serve(
+    rows: int,
+    cols: int,
+    group_topk: int,
+    *,
+    logits_dtype: torch.dtype = torch.float32,
+) -> bool:
+    """Host-side prediction used to request BF16 scores from DeepGEMM."""
+    if not envs.SGLANG_PPU_DSA_USE_DEEPSELECT_EXTEND.get() or not is_sail():
+        return False
+    if not _deepselect_available():
+        return False
+    if logits_dtype not in (torch.float32, torch.bfloat16):
+        return False
+
+    from sglang.kernels.ops.attention.dsa.deep_select import (
+        KPOOL_SUPPORTED_GROUP_TOPK,
+        kpool_group_topk_shape_reason,
+    )
+
+    if group_topk not in KPOOL_SUPPORTED_GROUP_TOPK:
+        return False
+    return kpool_group_topk_shape_reason(rows, cols, group_topk) is None
+
+
+def _deepselect_kpool_skip_reason(
+    logits: torch.Tensor, group_topk: int
+) -> Optional[str]:
+    from sglang.kernels.ops.attention.dsa.deep_select import (
+        kpool_group_topk_shape_reason,
+    )
+
+    if not is_sail():
+        return "not a PPU(sail) device"
+    if logits.dim() != 2:
+        return f"kpool logits rank {logits.dim()} != 2"
+    if logits.dtype not in (torch.float32, torch.bfloat16):
+        return f"kpool logits dtype {logits.dtype} is neither float32 nor bfloat16"
+    return kpool_group_topk_shape_reason(
+        logits.shape[0], logits.shape[1], group_topk
+    )
+
+
+def deepselect_kpool_group_ids(
+    logits: torch.Tensor,
+    group_lengths: torch.Tensor,
+    group_topk: int,
+    row_starts: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    """Return window-relative pool ids, or None to retain the incumbent route."""
+    # EXTEND defaults on in this tree; non-PPU callers must remain completely
+    # silent and retain their existing backend rather than logging a gate miss.
+    if not envs.SGLANG_PPU_DSA_USE_DEEPSELECT_EXTEND.get() or not is_sail():
+        return None
+
+    reason = _deepselect_kpool_skip_reason(logits, group_topk)
+    if reason is None and not _deepselect_available():
+        reason = "the deep_select wheel is not importable on this device"
+    if reason is not None:
+        if reason not in _DEEPSELECT_LOGGED:
+            _DEEPSELECT_LOGGED.add(reason)
+            logger.warning(
+                "SGLANG_PPU_DSA_USE_DEEPSELECT_EXTEND is on but kpool was "
+                "skipped: %s",
+                reason,
+            )
+        return None
+
+    from sglang.kernels.ops.attention.dsa.deep_select import topk_kpool_groups
+
+    try:
+        group_ids = topk_kpool_groups(
+            logits, group_lengths, group_topk, row_starts=row_starts
+        )
+    except ImportError:
+        reason = "the deep_select wheel is not importable on this device"
+        if reason not in _DEEPSELECT_LOGGED:
+            _DEEPSELECT_LOGGED.add(reason)
+            logger.warning("DeepSelect kpool selection skipped: %s", reason)
+        return None
+
+    if _DEEPSELECT_KPOOL_HIT not in _DEEPSELECT_LOGGED:
+        _DEEPSELECT_LOGGED.add(_DEEPSELECT_KPOOL_HIT)
+        logger.info(
+            "DSA kpool top-k served by PPU deep_select "
+            "(rows=%d cols=%d group_topk=%d logits=%s)",
+            logits.shape[0],
+            logits.shape[1],
+            group_topk,
+            logits.dtype,
+        )
+    return group_ids
 
 
 def _topk_transform_deep_select_extend(

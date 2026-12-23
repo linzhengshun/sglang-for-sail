@@ -98,7 +98,10 @@ class DeepseekModelNextN(nn.Module):
         )
         use_glm_fp8_eh_proj = (
             get_platform().is_ppu
-            and is_glm_moe_dsa(config)
+            and (
+                is_glm_moe_dsa(config)
+                or getattr(config, "model_type", None) == "glm5_next_text"
+            )
             and envs.SGLANG_PPU_DENSE_GEMM_MODE.get() == "w8a8"
         )
         if use_quark_eh_proj or use_glm_fp8_eh_proj:

@@ -109,7 +109,7 @@ class PPUDenseFP8Method(UnquantizedLinearMethod):
         return output
 
 
-def enable_ppu_dense_fp8(layers, *, glm=False):
+def enable_ppu_dense_fp8(layers, *, glm=False, allowed_leaves=None):
     from sglang.srt.layers import deep_gemm_wrapper
 
     if get_device_sm() < 89 or not deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM:
@@ -122,6 +122,7 @@ def enable_ppu_dense_fp8(layers, *, glm=False):
         "fused_qkvg_proj",
         "fused_qkvgbfa_proj",
         "fused_qkvbfg_a_proj",
+        "fused_bfg_a_proj",
         "fused_qkv_a_proj_with_mqa",
         "q_proj",
         "q_a_proj",
@@ -129,7 +130,21 @@ def enable_ppu_dense_fp8(layers, *, glm=False):
         "o_proj",
     }
     if glm:
-        projections.update(("q_b_proj", "eh_proj", "lm_head", "weights_proj", "wk_weights_proj", "wk"))
+        projections.update(
+            (
+                "q_b_proj",
+                "eh_proj",
+                "lm_head",
+                "weights_proj",
+                "wk_weights_proj",
+                "wk",
+                "f_a_proj",
+                "f_b_proj",
+                "b_proj",
+                "g_a_proj",
+                "g_b_proj",
+            )
+        )
     parallel = get_parallel()
     replicated_q = set()
     if parallel.dcp_enabled and parallel.dcp_replicate_q_proj:
@@ -142,10 +157,41 @@ def enable_ppu_dense_fp8(layers, *, glm=False):
             if isinstance(attn, DeepseekV2AttentionMLA)
         }
     count = 0
+    kpool_indexers = []
+    if glm:
+        from sglang.srt.layers.attention.dsa.dsa_indexer_kpool import IndexerKPool
+
+        kpool_indexers = [
+            module for module in layers.modules() if isinstance(module, IndexerKPool)
+        ]
+    kpool_projections = {
+        projection
+        for indexer in kpool_indexers
+        for projection in (indexer.wq_b, indexer.wk)
+    }
+    if (
+        allowed_leaves is not None
+        and "index_kpool_compress_gate" in allowed_leaves
+    ):
+        for indexer in kpool_indexers:
+            if getattr(indexer, "quant_method", None) is not None:
+                continue
+            weight = indexer.index_kpool_compress_gate
+            if (
+                weight.dtype == torch.bfloat16
+                and weight.shape[0] > 0
+                and weight.shape[1] % 16 == 0
+            ):
+                indexer.quant_method = PPUDenseFP8Method()
+                count += 1
     for name, layer in layers.named_modules():
         leaf = name.rsplit(".", 1)[-1]
-        indexer_projection = glm and ".indexer." in name and leaf in (
-            "wq_b", "wk", "weights_proj", "wk_weights_proj"
+        if allowed_leaves is not None and leaf not in allowed_leaves:
+            continue
+        indexer_projection = (
+            glm
+            and leaf in ("wq_b", "wk", "weights_proj", "wk_weights_proj")
+            and (".indexer." in name or layer in kpool_projections)
         )
         router = glm and name.endswith(".mlp.gate")
         if not router and not indexer_projection and (

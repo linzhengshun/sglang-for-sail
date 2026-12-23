@@ -4362,6 +4362,8 @@ class HybridLinearKVPool(KVCache):
         host_to_device_ratio: Optional[int] = None,
         use_fp4_indexer: bool = False,
         use_combined_kv_buffer: bool = False,
+        layer_shard_rank: Optional[int] = None,
+        layer_shard_size: Optional[int] = None,
     ):
         self.size = size
         self.dtype = dtype
@@ -4422,6 +4424,9 @@ class HybridLinearKVPool(KVCache):
                 if host_to_device_ratio is None
                 else {"host_to_device_ratio": host_to_device_ratio}
             )
+            if layer_shard_rank is not None:
+                hisparse_kwargs["layer_shard_rank"] = layer_shard_rank
+                hisparse_kwargs["layer_shard_size"] = layer_shard_size
             self.full_kv_pool = DSAPoolClass(
                 size=size,
                 page_size=self.page_size,
@@ -4460,9 +4465,21 @@ class HybridLinearKVPool(KVCache):
                 enable_memory_saver=enable_memory_saver,
                 **({"use_combined_kv_buffer": True} if use_combined_kv_buffer else {}),
             )
-        if isinstance(self.full_kv_pool, MHATokenToKVPool):
-            # Only the hybrid root knows the model IDs of its compact child.
-            self.full_kv_pool.model_layer_ids = tuple(full_attention_layer_ids)
+        # Only the hybrid root knows the model IDs of its compact child.
+        self.full_kv_pool.model_layer_ids = tuple(full_attention_layer_ids)
+        self.layer_shard_enabled = getattr(
+            self.full_kv_pool, "layer_shard_enabled", False
+        )
+        self.layer_shard_rank = getattr(self.full_kv_pool, "layer_shard_rank", None)
+        self.layer_shard_size = getattr(self.full_kv_pool, "layer_shard_size", 1)
+        if self.layer_shard_enabled:
+            local_start, _ = self.full_kv_pool._owned_local_layer_range()
+            self.full_kv_pool.layer_shard_start = self.full_kv_pool.model_layer_ids[
+                local_start
+            ]
+        self.layer_shard_start = getattr(
+            self.full_kv_pool, "layer_shard_start", self.start_layer
+        )
         self.full_attention_layer_id_mapping = {
             id: i for i, id in enumerate(full_attention_layer_ids)
         }
@@ -4510,6 +4527,10 @@ class HybridLinearKVPool(KVCache):
         return getattr(self.full_kv_pool, "quant_block_size", None)
 
     @property
+    def use_fp4_indexer(self) -> bool:
+        return bool(getattr(self.full_kv_pool, "use_fp4_indexer", False))
+
+    @property
     def index_kpool(self) -> int:
         return getattr(self.full_kv_pool, "index_kpool", 1)
 
@@ -4543,6 +4564,10 @@ class HybridLinearKVPool(KVCache):
 
     def get_kv_layer_ids(self):
         """Global layer ids aligned with the full-attention KV buffers."""
+        full = self.full_kv_pool
+        if getattr(full, "layer_shard_enabled", False):
+            start, end = full._owned_local_layer_range()
+            return [full.model_layer_ids[i] for i in range(start, end)]
         layer_ids = list(self.full_attention_layer_id_mapping)
         if self.use_mla and _is_npu and layer_ids:
             data_ptrs, _, _ = self.get_contiguous_buf_infos()
@@ -4737,6 +4762,21 @@ class HybridLinearKVPool(KVCache):
 
     def move_kv_cache(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor):
         self.full_kv_pool.move_kv_cache(tgt_loc, src_loc)
+
+    def prepare_layer_split_broadcast(
+        self, forward_batch, page_indices: torch.Tensor, seq_len_tensor: torch.Tensor
+    ) -> None:
+        prepare = getattr(self.full_kv_pool, "prepare_layer_split_broadcast", None)
+        if prepare is not None:
+            prepare(forward_batch, page_indices, seq_len_tensor)
+
+    def prefetch_kv_buffer(self, layer_id: int, *args, **kwargs):
+        prefetch = getattr(self.full_kv_pool, "prefetch_kv_buffer", None)
+        if prefetch is None:
+            return None
+        return prefetch(
+            self._transfer_full_attention_id(layer_id), *args, **kwargs
+        )
 
     def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
         kv_cpu = self.full_kv_pool.get_cpu_copy(indices, req_pool_index=req_pool_index)
@@ -5588,7 +5628,11 @@ class DSATokenToKVPool(MLATokenToKVPool):
                 is_fp4_indexer_cache_enabled,
             )
 
-            return index_kpool == 1 and is_fp4_indexer_cache_enabled()
+            return is_fp4_indexer_cache_enabled()
+        if index_kpool != 1:
+            # The native non-SAIL KPool implementation has no packed-FP4 Q/K
+            # writer/reader pair; never allocate a layout its indexer cannot use.
+            return False
         return (
             get_exec().kernel.enable_fp4_indexer
             or get_exec().kernel.enable_dsa_fp4_indexer
@@ -5650,8 +5694,6 @@ class DSATokenToKVPool(MLATokenToKVPool):
         # self.index_k_scale_dtype = torch.float32
         self.index_head_dim = index_head_dim
         self.use_fp4_indexer = use_fp4_indexer
-        if self.use_fp4_indexer and index_kpool != 1:
-            raise ValueError("FP4 indexer does not yet support pooled index keys.")
         self.index_bytes_per_token = self.index_bytes_per_token_for(
             index_head_dim, self.use_fp4_indexer, self.use_bf16_indexer
         )
@@ -5664,7 +5706,6 @@ class DSATokenToKVPool(MLATokenToKVPool):
         self.index_page_size = self.page_size // index_kpool
         if dcp_replicated:
             self.index_page_size //= get_parallel().attn_dcp_size
-        self.use_fp4_indexer = use_fp4_indexer
         if index_buf_size is None:
             dcp_size = get_parallel().attn_dcp_size
             index_buf_size = (

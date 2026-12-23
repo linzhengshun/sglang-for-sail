@@ -258,6 +258,14 @@ def is_glm_moe_dsa(config) -> bool:
     )
 
 
+def is_glm5_next(config) -> bool:
+    """True for GLM-5.3 Flash, both the main arch and the NextN draft head."""
+    return _hf_arch(config) in (
+        "Glm5NextForConditionalGeneration",
+        "Glm5NextForConditionalGenerationNextN",
+    )
+
+
 KIMI_K3_ARCHS = (
     "KimiK3ForConditionalGeneration",
     "KimiK31ForConditionalGeneration",

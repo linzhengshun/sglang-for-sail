@@ -348,6 +348,38 @@ def _downcast_to_mxfp4_opt(
     tl.store(mx_tensor_ptr + mx_tensor_offsets, out_tensor, mask=full_mask_mxt)
 
 
+@triton.jit
+def _quantize_mxfp4_row(x):
+    """Quantize one logical D128 row with the downcast kernel's MXFP4 contract.
+
+    Each 32-value block uses the same round-up UE8M0 exponent as
+    ``_downcast_to_mxfp4_opt``. E2M1 values use round-to-nearest-even and the
+    same saturation grid as ``cvt.rn.satfinite.e2m1x2.f32``.
+    """
+    blocks = tl.reshape(x.to(tl.float32), (4, 32))
+    amax = tl.max(tl.abs(blocks), axis=1)
+    bits = ((amax / 6.0).to(tl.uint32, bitcast=True) + 0x007FFFFF) & 0x7F800000
+    scale = bits.to(tl.float32, bitcast=True)
+    inv_scale = tl.where(scale == 0, 0.0, 1.0 / scale)
+    values = tl.reshape(blocks * inv_scale[:, None], (128,))
+    magnitude = tl.minimum(tl.abs(values), 6.0)
+    step = tl.where(magnitude < 2.0, 0.5, tl.where(magnitude < 4.0, 1.0, 2.0))
+    rounded = tl.extra.libdevice.rint(magnitude / step) * step
+    code = (rounded > 0.0).to(tl.uint8)
+    code += (rounded > 0.5).to(tl.uint8)
+    code += (rounded > 1.0).to(tl.uint8)
+    code += (rounded > 1.5).to(tl.uint8)
+    code += (rounded > 2.0).to(tl.uint8)
+    code += (rounded > 3.0).to(tl.uint8)
+    code += (rounded > 4.0).to(tl.uint8)
+    code |= ((values.to(tl.uint32, bitcast=True) >> 28) & 8).to(tl.uint8)
+    low, high = tl.split(tl.reshape(code, (64, 2)))
+    packed = low | (high << 4)
+    shifts = tl.arange(0, 4) * 8
+    packed_scale = tl.sum((bits >> 23) << shifts, axis=0).to(tl.int32)
+    return packed, packed_scale
+
+
 def downcast_to_mxfp4_indexer(
     src_tensor: torch.Tensor,
     axis: int,
@@ -426,9 +458,11 @@ def downcast_to_mxfp4_indexer(
         out_scale = kernel_scale.reshape(*batch_shape, 1)
         # out_scale = pack_e8m0_scales_to_int32(out_scale)
     else:
+        # Keep the same packed-int32 scale contract as the non-empty launch.
+        # In particular, an empty Q must remain (uint8[Q,H,64], int32[Q,H]).
         batch_shape = src_tensor.shape[:-1]
         out_scale = torch.empty(
-            *batch_shape, S_groups, dtype=torch.uint8, device=src_tensor.device
+            *batch_shape, 1, dtype=torch.int32, device=src_tensor.device
         )
 
     out_quant_tensor = out_quant_tensor.transpose(axis, ndim - 1)

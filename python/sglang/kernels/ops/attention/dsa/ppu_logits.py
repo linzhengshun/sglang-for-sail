@@ -42,9 +42,18 @@ def restore_ragged_logits(
         raise ValueError(
             "Logit rows and bounds must agree; column count must be nonnegative."
         )
-    out = torch.empty(
-        (compressed.shape[0], num_columns), device=compressed.device, dtype=dtype
+    # Keep BF16 restored rows directly consumable by DeepSelect. Slicing the
+    # aligned allocation preserves the logical global-column shape without a
+    # second full-width staging pass.
+    alignment_bytes = 1024 if dtype is torch.bfloat16 else 16
+    alignment_elems = max(1, alignment_bytes // dtype.itemsize)
+    aligned_columns = (
+        (num_columns + alignment_elems - 1) // alignment_elems * alignment_elems
     )
+    storage = torch.empty(
+        (compressed.shape[0], aligned_columns), device=compressed.device, dtype=dtype
+    )
+    out = storage[:, :num_columns]
     if out.numel():
         _restore_ragged_logits[(out.shape[0], triton.cdiv(num_columns, 256))](
             compressed,

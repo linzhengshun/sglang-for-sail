@@ -26,35 +26,93 @@ MQA_LOGITS_MAX_BYTES_ROCM = 2**31 - 1
 MQA_LOGITS_ROW_ALIGN_ELEMS = 256
 
 
-def sail_mqa_logits(q, kv, weights, starts, ends, *, max_seqlen_k=0):
-    """PPU weighted logits: request-relative MXFP4 columns, weights-selected INT8 dtype."""
+def _sail_logits_dtype_request(fn, weights, logits_dtype, *, legacy_int8):
+    """Resolve an optional BF16 request without changing legacy FP32 calls.
+
+    INT8 historically infers its output width from the gate tensor. Preserve
+    that behavior for existing callers; kpool passes explicit FP32 gates when
+    it wants the default FP32 output.
+    """
+    if logits_dtype not in (torch.float32, torch.bfloat16):
+        raise ValueError(f"unsupported SAIL logits dtype: {logits_dtype}")
+
+    requested_dtype = logits_dtype
+    dtype_kwargs = {}
+    if requested_dtype is torch.bfloat16:
+        from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
+            kpool_bf16_scoring_supported,
+        )
+
+        if kpool_bf16_scoring_supported(fn):
+            dtype_kwargs["logits_dtype"] = torch.bfloat16
+        else:
+            # Older DeepGEMM builds retain their historical FP32-only ABI.
+            logits_dtype = torch.float32
+
+    weights_dtype = (
+        weights.dtype
+        if legacy_int8 and requested_dtype is torch.float32
+        else logits_dtype
+    )
+    return weights.to(weights_dtype).contiguous(), dtype_kwargs
+
+
+def sail_mqa_logits(
+    q,
+    kv,
+    weights,
+    starts,
+    ends,
+    *,
+    max_seqlen_k=0,
+    logits_dtype=torch.float32,
+):
+    """PPU weighted logits; MXFP4 always emits compressed BF16 rows.
+
+    ``attention_mqa_logits_fp4_dsa`` is DeepGEMM's internal JIT target for
+    ``fp8_fp4_mqa_logits``. Its public ABI has neither ``clean_logits`` nor
+    ``logits_dtype``: BF16 gates and BF16 output are mandatory.
+    """
     import deep_gemm
 
     if isinstance(q, tuple):
+        if len(q) != 2 or not isinstance(kv, tuple) or len(kv) != 2:
+            raise ValueError("MXFP4 ragged indexer requires (values, scales) Q/K")
         if max_seqlen_k <= 0:
             raise ValueError("MXFP4 indexer requires a positive max_seqlen_k")
+        if q[0].shape[-1] != 64 or kv[0].shape[-1] != 64:
+            raise ValueError("MXFP4 ragged indexer requires logical head_dim=128")
+        if q[1].dtype != torch.int32 or kv[1].dtype != torch.int32:
+            raise ValueError("MXFP4 Q/K scales must be packed UE8M0 int32 words")
         q = (q[0].contiguous().view(torch.int8), q[1].contiguous())
         kv = (kv[0].contiguous().view(torch.int8), kv[1].contiguous())
-        return deep_gemm.fp8_fp4_mqa_logits(
+        logits = deep_gemm.fp8_fp4_mqa_logits(
             q,
             kv,
             weights.to(torch.bfloat16).contiguous(),
-            starts,
-            ends,
+            starts.to(torch.int32).contiguous(),
+            ends.to(torch.int32).contiguous(),
             max_seqlen_k,
         )
-    fn = (
-        deep_gemm.int8_mqa_logits if q.dtype == torch.int8 else deep_gemm.fp8_mqa_logits
+        if logits.dtype != torch.bfloat16:
+            raise RuntimeError(
+                f"MXFP4 ragged logits must be native BF16, got {logits.dtype}"
+            )
+        return logits
+    use_int8 = q.dtype == torch.int8
+    fn = deep_gemm.int8_mqa_logits if use_int8 else deep_gemm.fp8_mqa_logits
+    weights, dtype_kwargs = _sail_logits_dtype_request(
+        fn, weights, logits_dtype, legacy_int8=use_int8
     )
-    dtype = weights.dtype if q.dtype == torch.int8 else torch.float32
     return fn(
         q,
         kv,
-        weights.to(dtype).contiguous(),
+        weights,
         starts,
         ends,
         clean_logits=False,
         max_seqlen_k=max_seqlen_k,
+        **dtype_kwargs,
     )
 
 
@@ -118,6 +176,7 @@ def sail_paged_mqa_logits(
     max_context_len,
     *,
     indices=None,
+    logits_dtype=torch.float32,
 ):
     """Reuse forward metadata only when it matches the PPU compute configuration."""
     import deep_gemm
@@ -135,26 +194,34 @@ def sail_paged_mqa_logits(
     ):
         raise ValueError("context lengths and block table must have one row per query")
     if packed:
+        if len(q) != 2 or q[1].dtype != torch.int32:
+            raise ValueError("MXFP4 paged Q requires packed int32 UE8M0 scales")
+        if values.shape[-1] != 64:
+            raise ValueError("MXFP4 paged indexer requires logical head_dim=128")
         if indices is None:
             raise ValueError("MXFP4 paged indexer requires real request indices")
         indices = indices.to(device=values.device, dtype=torch.int32).contiguous()
         if indices.ndim != 1 or indices.numel() != values.shape[0]:
             raise ValueError("request indices must contain one owner per query row")
         q = (values.contiguous().view(torch.int8), q[1].contiguous())
-        dtype, head_dim = torch.int8, values.shape[-1] * 2
+        # attention_paged_mqa_logits_fp4_grouped uses the logical dimension in
+        # metadata and has a fixed BF16 gate/output contract.
+        dtype, head_dim = torch.int8, 128
         weights = weights.to(torch.bfloat16).contiguous()
         fn = deep_gemm.fp8_fp4_paged_mqa_logits
+        dtype_kwargs = {}
     else:
         if indices is not None:
             raise ValueError("FP8/INT8 paged indexer does not accept request indices")
         dtype, head_dim = values.dtype, values.shape[-1]
-        weights = weights.to(
-            weights.dtype if dtype == torch.int8 else torch.float32
-        ).contiguous()
+        use_int8 = dtype == torch.int8
         fn = (
             deep_gemm.int8_paged_mqa_logits
-            if dtype == torch.int8
+            if use_int8
             else deep_gemm.fp8_paged_mqa_logits
+        )
+        weights, dtype_kwargs = _sail_logits_dtype_request(
+            fn, weights, logits_dtype, legacy_int8=use_int8
         )
     config = (
         values.shape[0],
@@ -176,7 +243,7 @@ def sail_paged_mqa_logits(
         )
     indices = schedule_meta.indices
     schedule_meta = schedule_meta.tensor
-    return fn(
+    logits = fn(
         q,
         kv_cache,
         weights,
@@ -185,7 +252,13 @@ def sail_paged_mqa_logits(
         schedule_meta,
         max_context_len,
         indices=indices,
+        **dtype_kwargs,
     )
+    if packed and logits.dtype != torch.bfloat16:
+        raise RuntimeError(
+            f"MXFP4 paged logits must be native BF16, got {logits.dtype}"
+        )
+    return logits
 
 
 def mqa_logits_free_mem_fraction() -> float:

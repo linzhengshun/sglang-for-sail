@@ -24,7 +24,7 @@ import tqdm
 from transformers import PretrainedConfig
 
 from sglang.kernels.arch import current_arch
-from sglang.srt.configs.model_config import is_glm_moe_dsa
+from sglang.srt.configs.model_config import is_glm5_next, is_glm_moe_dsa
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
@@ -953,11 +953,20 @@ class DeepseekV2WeightLoaderMixin:
                 self_attn.w_vc = bind_or_assign(self_attn.w_vc, w_vc.contiguous())
                 self_attn.use_deep_gemm_bmm = True
 
+            # Build per-channel FP8 derived weights from the post-load BF16 tensors.
+            # Serialized FP8 dequantized above is therefore requantized here, matching
+            # the existing GLM-5.2 path rather than preserving its original scales.
             if (
                 _is_sail
-                and is_glm_moe_dsa(self.config)
+                and (is_glm_moe_dsa(self.config) or is_glm5_next(self.config))
                 and envs.SGLANG_PPU_DENSE_GEMM_MODE.get() == "w8a8"
                 and not get_parallel().dcp_enabled
+                # Prefill CP keeps full-head weights. CP decode attention-TP
+                # temporarily shards w_kc/w_vc, but cannot shard these FP8 tuples.
+                and not (
+                    get_parallel().enable_cp_decode_attn_tp
+                    and get_parallel().attn_cp_size > 1
+                )
                 and not (get_lora().enable_lora or get_lora().lora_paths)
                 and not getattr(self_attn.kv_b_proj, "set_lora", False)
                 and not use_deep_gemm_bmm

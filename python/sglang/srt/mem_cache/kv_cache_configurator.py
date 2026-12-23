@@ -2524,9 +2524,7 @@ class KVCacheConfigurator:
         )
 
         use_fp4_indexer = (
-            current_platform.is_sail()
-            and get_dsa_index_kpool(self.model_config.hf_config) == 1
-            and is_fp4_indexer_cache_enabled()
+            current_platform.is_sail() and is_fp4_indexer_cache_enabled()
         )
         if self.kv_shard_rank is not None:
             if dsa_cp_layer_shard_rank is not None or get_memory().enable_hisparse:
@@ -2536,6 +2534,7 @@ class KVCacheConfigurator:
             PoolCls = PageInterleaveDSATokenToKVPool
             pool_kwargs["shard_spec"] = self.kv_shard_spec
             pool_kwargs["shard_group"] = self.kv_shard_group
+            pool_kwargs["use_fp4_indexer"] = use_fp4_indexer
         elif get_memory().enable_hisparse and not self.is_draft_worker:
             reject_out_of_tree_path(
                 current_platform, subsystem="the HiSparse DSA KV pool"
@@ -2916,6 +2915,8 @@ class KVCacheConfigurator:
         quant_method = self._build_mha_quant_method(
             num_layers=len(full_attention_layer_ids)
         )
+        from sglang.srt.layers.cp.utils import get_glm_dsa_cp_layer_shard_info
+
         full_pool_class = self._hybrid_full_attention_pool_class(
             mha_pool_class=mha_pool_class,
             mla_pool_class=mla_pool_class,
@@ -2935,6 +2936,23 @@ class KVCacheConfigurator:
             extra_args["host_to_device_ratio"] = (
                 parse_hisparse_config().host_to_device_ratio
             )
+        (
+            dsa_cp_layer_shard_rank,
+            dsa_cp_layer_shard_size,
+        ) = get_glm_dsa_cp_layer_shard_info(self)
+        if dsa_cp_layer_shard_rank is not None:
+            if get_memory().enable_hisparse:
+                raise ValueError(
+                    "HiSparse cannot combine with DSA cache layer split."
+                )
+            from sglang.srt.mem_cache.dsa_cache_layer_split import (
+                LayerSplitDSATokenToKVPool,
+            )
+
+            full_pool_class = LayerSplitDSATokenToKVPool
+            extra_args["layer_shard_rank"] = dsa_cp_layer_shard_rank
+            extra_args["layer_shard_size"] = dsa_cp_layer_shard_size
+
         from sglang.srt.layers.attention.qsa.config import (
             parse_qsa_profile,
         )

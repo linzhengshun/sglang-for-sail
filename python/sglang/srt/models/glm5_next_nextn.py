@@ -16,14 +16,27 @@
 import copy
 import logging
 
+from torch import nn
+
+from sglang.srt.environ import envs
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
-from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
+from sglang.srt.models.glm5_next import (
+    Glm5NextForConditionalGeneration,
+    Glm5NextLinearAttention,
+)
 from sglang.srt.models.utils import WeightsMapper
+from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
 
 
 class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
+    def set_lm_head_from_target(self, lm_head):
+        if getattr(
+            getattr(lm_head, "quant_method", None), "channelwise_ppu_fp8", False
+        ):
+            self.lm_head = lm_head
+
     packed_modules_mapping = {
         **DeepseekV3ForCausalLMNextN.packed_modules_mapping,
         "fused_qkv_a_proj_with_mqa": ["q_a_proj", "kv_a_proj_with_mqa"],
@@ -167,6 +180,50 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
             quant_config=quant_config,
             prefix=prefix,
         )
+        if get_platform().is_ppu:
+            dense_mode = envs.SGLANG_PPU_DENSE_GEMM_MODE.get()
+            if dense_mode == "w8a8":
+                from sglang.srt.layers.attention.dsa.dsa_indexer_kpool import (
+                    IndexerKPool,
+                )
+                from sglang.srt.layers.quantization.ppu_dense_fp8 import (
+                    enable_ppu_dense_fp8,
+                )
+
+                kda_layers = nn.ModuleList(
+                    module
+                    for module in self.modules()
+                    if isinstance(module, Glm5NextLinearAttention)
+                )
+                enable_ppu_dense_fp8(
+                    kda_layers,
+                    glm=True,
+                    allowed_leaves={
+                        "fused_bfg_a_proj",
+                        "qkv_proj",
+                        "o_proj",
+                        "f_a_proj",
+                        "f_b_proj",
+                        "b_proj",
+                        "g_a_proj",
+                        "g_b_proj",
+                    },
+                )
+                kpool_indexers = nn.ModuleList(
+                    module
+                    for module in self.modules()
+                    if isinstance(module, IndexerKPool)
+                )
+                enable_ppu_dense_fp8(
+                    kpool_indexers,
+                    glm=True,
+                    allowed_leaves={"wq_b", "wk", "index_kpool_compress_gate"},
+                )
+                enable_ppu_dense_fp8(
+                    self, glm=True, allowed_leaves={"eh_proj", "lm_head"}
+                )
+            elif dense_mode != "bf16":
+                raise ValueError(f"Unsupported GLM PPU dense GEMM mode: {dense_mode}")
 
     def load_weights(self, weights):
         if not hasattr(self, "fuse_qkv_a_proj"):

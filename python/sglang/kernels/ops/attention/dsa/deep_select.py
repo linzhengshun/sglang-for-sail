@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Optional
+from typing import Dict, Optional
 
 import torch
 import triton
@@ -218,3 +218,196 @@ def topk_transform_paged_slots(
         1024,
     )
     return out
+
+
+# Pool-level selection for index_kpool > 1. The served band mirrors the fused
+# kpool buckets; smaller calls retain the incumbent selection kernel.
+KPOOL_SUPPORTED_GROUP_TOPK = (128, 160, 192, 224, 256, 512)
+KPOOL_SERVE_MIN_ROWS = 4
+KPOOL_SERVE_MIN_COLS = 8192
+
+# DeepSelect runs once per DSA layer. Reuse and grow one BF16 staging allocation
+# per device instead of allocating a wide score matrix for every layer.
+_kpool_pack_buffers: Dict[int, torch.Tensor] = {}
+
+
+def kpool_group_topk_shape_reason(
+    rows: int, cols: int, group_topk: int
+) -> Optional[str]:
+    """Return why pool-level selection stays on the incumbent, else None."""
+    if group_topk not in KPOOL_SUPPORTED_GROUP_TOPK:
+        return (
+            f"pool-level topk {group_topk} is not a served kpool bucket "
+            f"{KPOOL_SUPPORTED_GROUP_TOPK}"
+        )
+    if not 0 < group_topk <= MAX_TOPK:
+        return (
+            f"group_topk {group_topk} outside the deep_select contract "
+            f"(1..{MAX_TOPK})"
+        )
+    if rows < KPOOL_SERVE_MIN_ROWS or cols < KPOOL_SERVE_MIN_COLS:
+        return (
+            f"rows={rows} cols={cols} below the kpool served band "
+            f"(rows>={KPOOL_SERVE_MIN_ROWS} and cols>={KPOOL_SERVE_MIN_COLS})"
+        )
+    return None
+
+
+def _kpool_alignment_bytes() -> int:
+    import deep_select
+
+    return deep_select.get_stride_requirement()[0]
+
+
+@triton.jit
+def _pack_kpool_group_scores(
+    scores,
+    lengths,
+    row_starts,
+    packed,
+    SCORE_ROW_STRIDE: tl.constexpr,
+    SCORE_COL_STRIDE: tl.constexpr,
+    PACKED_ROW_STRIDE: tl.constexpr,
+    HAS_STARTS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Stage each score window at column zero in BF16."""
+    # Large prefill score matrices can exceed int32 pointer offsets.
+    row = tl.program_id(0).to(tl.int64)
+    length = tl.load(lengths + row)
+    start = tl.load(row_starts + row) if HAS_STARTS else 0
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    values = tl.load(
+        scores + row * SCORE_ROW_STRIDE + (start + cols) * SCORE_COL_STRIDE,
+        mask=cols < length,
+        other=0.0,
+    )
+    tl.store(
+        packed + row * PACKED_ROW_STRIDE + cols,
+        values.to(tl.bfloat16),
+        mask=cols < length,
+    )
+
+
+def _kpool_pack_buffer(rows: int, cols: int, device: torch.device) -> torch.Tensor:
+    """Return an aligned, cached BF16 view of at least ``[rows, cols]``."""
+    key = device.index if device.index is not None else torch.cuda.current_device()
+    alignment = _kpool_alignment_bytes()
+    alignment_elems = alignment // torch.bfloat16.itemsize
+    aligned_cols = triton.cdiv(cols, alignment_elems) * alignment_elems
+    cached = _kpool_pack_buffers.get(key)
+    if (
+        cached is not None
+        and cached.shape[0] >= rows
+        and cached.stride(0) >= aligned_cols
+    ):
+        return cached[:rows, :cols]
+
+    rows_alloc = max(rows, cached.shape[0] if cached is not None else 0, 1)
+    cols_alloc = max(aligned_cols, cached.stride(0) if cached is not None else 0)
+    allocated = torch.empty(
+        (rows_alloc * cols_alloc + alignment_elems,),
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    offset = (-allocated.data_ptr() % alignment) // torch.bfloat16.itemsize
+    allocated = allocated[offset : offset + rows_alloc * cols_alloc].view(
+        rows_alloc, cols_alloc
+    )
+    if allocated.data_ptr() % alignment:
+        raise RuntimeError(
+            f"the kpool staging buffer is not {alignment}B aligned "
+            f"(addr={allocated.data_ptr():#x})"
+        )
+    _kpool_pack_buffers[key] = allocated
+    return allocated[:rows, :cols]
+
+
+def topk_kpool_groups(
+    scores: torch.Tensor,
+    lengths: torch.Tensor,
+    group_topk: int,
+    row_starts: Optional[torch.Tensor] = None,
+    max_seq_len: Optional[int] = None,
+) -> torch.Tensor:
+    """Select pooled columns with the PPU wheel.
+
+    Native BF16 logits go straight to DeepSelect whenever their storage layout
+    is aligned. For restored ragged rows, columns before ``row_starts`` are
+    -inf, so ranking through ``start + length`` and applying a negative output
+    offset yields the same window-relative IDs without repacking the matrix.
+    FP32 retains the legacy BF16 staging compatibility path. Shape gating
+    belongs to the caller.
+    """
+    import deep_select
+
+    rows, cols = scores.shape
+    if rows == 0:
+        return scores.new_empty((0, group_topk), dtype=torch.int32)
+
+    lengths = lengths.to(torch.int32).contiguous()
+    starts = None if row_starts is None else row_starts.to(torch.int32).contiguous()
+    alignment = _kpool_alignment_bytes()
+    direct_bf16 = (
+        scores.dtype == torch.bfloat16
+        and scores.stride(1) == 1
+        and scores.stride(0) * scores.element_size() % alignment == 0
+        and scores.data_ptr() % alignment == 0
+    )
+    if direct_bf16:
+        if starts is None:
+            ends = lengths.clamp(max=cols)
+            output_idx_offset = None
+        else:
+            ends = (starts + lengths).clamp(max=cols)
+            # DeepSelect ranks global restored columns; KPool expansion consumes
+            # request-window-relative group IDs. Holes become negative and are
+            # filtered by _finish_kpool_group_selection.
+            output_idx_offset = -starts
+        _, groups = deep_select.topk(
+            scores,
+            group_topk,
+            sorted=False,
+            begin=None,
+            end=ends,
+            indices_type=torch.int32,
+            sorted_index=False,
+            output_idx=None,
+            output_idx_offset=output_idx_offset,
+            idx_oob_fill_value=-1,
+            abort_when_nan_found=False,
+            return_value=False,
+        )
+        return groups.contiguous()
+
+    packed_cols = cols if max_seq_len is None else min(cols, max_seq_len)
+    # The wheel requires a view at least group_topk wide even for short rows.
+    packed_cols = max(packed_cols, group_topk)
+    packed = _kpool_pack_buffer(rows, packed_cols, scores.device)
+    block = 4096 if packed_cols >= 4096 else 1024
+    _pack_kpool_group_scores[(rows, triton.cdiv(packed_cols, block))](
+        scores,
+        lengths,
+        starts,
+        packed,
+        scores.stride(0),
+        scores.stride(1),
+        packed.stride(0),
+        starts is not None,
+        block,
+    )
+    _, groups = deep_select.topk(
+        packed,
+        group_topk,
+        sorted=False,
+        begin=None,
+        end=lengths.clamp(max=packed_cols),
+        indices_type=torch.int32,
+        sorted_index=False,
+        output_idx=None,
+        output_idx_offset=None,
+        idx_oob_fill_value=-1,
+        abort_when_nan_found=False,
+        return_value=False,
+    )
+    return groups.contiguous()

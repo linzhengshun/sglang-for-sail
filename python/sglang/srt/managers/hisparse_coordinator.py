@@ -215,6 +215,11 @@ class HiSparseSpecSwapManager:
         # unique misses exceed the capacity takes the scratch_overflow path,
         # whose victim search and tail fixup dominated decode (measured 2.3ms ->
         # 0.14ms on the commit kernel once overflow cannot happen).
+        page_size = coordinator.mem_pool_device.page_size
+        if page_size > 1:
+            workspace_capacity = (
+                (workspace_capacity + page_size - 1) // page_size * page_size
+            )
         self.scratch_capacity = workspace_capacity
         hash_size = 1 << max(1, (2 * coordinator.device_buffer_size - 1).bit_length())
         self._cache_index = torch.full(
@@ -1453,7 +1458,14 @@ class HiSparseCoordinator:
         if req.hisparse_staging:
             self._release_staging(req)
         else:
-            self.request_finished(req, cache=False)
+            from sglang.srt.runtime_context import get_disagg
+
+            cache = (
+                None
+                if get_disagg().disaggregation_mode == "null" and req.finished()
+                else False
+            )
+            self.request_finished(req, cache=cache)
 
     def request_finished(self, req: Req, cache: Optional[bool] = None):
         # release resources only after the execution of a potential overlapped batch

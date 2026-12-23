@@ -278,7 +278,8 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
     ) -> None:
         if self._layer_broadcast_forward_batch is forward_batch:
             return
-        page_end = _valid_page_end(page_indices, seq_len_tensor, self.page_size)
+        index_page_size = self.index_page_size
+        page_end = _valid_page_end(page_indices, seq_len_tensor, index_page_size)
         cp_group = get_parallel().attn_cp_group
         torch.distributed.all_reduce(
             page_end, op=torch.distributed.ReduceOp.MAX, group=cp_group.cpu_group
@@ -288,7 +289,7 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         self._layer_broadcast_forward_batch = forward_batch
         self._layer_broadcast_page_ranges = page_ranges
         self._layer_broadcast_token_ranges = [
-            (start * self.page_size, end * self.page_size)
+            (start * index_page_size, end * index_page_size)
             for start, end in page_ranges
         ]
         self.remote_kv_layer_id = None

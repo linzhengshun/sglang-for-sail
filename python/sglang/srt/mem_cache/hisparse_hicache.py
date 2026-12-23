@@ -71,6 +71,7 @@ class HiSparseHiCache:
         self, req_pool_idx: int, *, start_pos: int, num_tokens: int
     ) -> torch.Tensor:
         assert start_pos >= self._owned_start.get(req_pool_idx, 0)
+        self._owned_start.setdefault(req_pool_idx, start_pos)
         return self.mem_pool_host.alloc_paged_token_slots(
             self.req_to_host_pool,
             self.req_to_host_pool_allocated_len,
@@ -105,7 +106,9 @@ class HiSparseHiCache:
 
     def finish(self, req: Req, *, cache: bool) -> None:
         req_pool_idx = req.kv.req_pool_idx
-        owned_start = self._owned_start.pop(req_pool_idx)
+        owned_start = self._owned_start.pop(req_pool_idx, None)
+        if owned_start is None:
+            return
         allocated_len = int(self.req_to_host_pool_allocated_len[req_pool_idx])
         try:
             if cache:

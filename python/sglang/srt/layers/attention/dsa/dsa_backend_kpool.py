@@ -122,6 +122,7 @@ class DeepseekSparseAttnBackendKPoolMixin:
                 topk_transform_method=topk_transform_method,
                 full_real_page_table=kpool_inputs.full_real_page_table,
                 full_seqlens_expanded=kpool_inputs.full_seqlens_expanded,
+                token_to_kv_pool=self.token_to_kv_pool,
                 **local_query_inputs(forward_batch, metadata),
             )
 

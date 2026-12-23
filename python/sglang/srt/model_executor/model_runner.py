@@ -1143,9 +1143,13 @@ class ModelRunner:
         from sglang.srt.mem_cache.sparsity import parse_hisparse_config
 
         hisparse_cfg = parse_hisparse_config()
-        hisparse_top_k = getattr(
-            self.model_config.hf_text_config, "index_topk", hisparse_cfg.top_k
-        )
+        hf_text_config = self.model_config.hf_text_config
+        index_topk = getattr(hf_text_config, "index_topk", None)
+        if index_topk is None:
+            hisparse_top_k = hisparse_cfg.top_k
+        else:
+            index_kpool = getattr(hf_text_config, "index_kpool", 1) or 1
+            hisparse_top_k = index_topk + max(0, index_kpool - 1)
         self.hisparse_coordinator = HiSparseCoordinator(
             req_to_token_pool=self.req_to_token_pool,
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
