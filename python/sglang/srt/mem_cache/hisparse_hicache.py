@@ -104,7 +104,9 @@ class HiSparseHiCache:
             load=True,
         )
 
-    def finish(self, req: Req, *, cache: bool) -> None:
+    def finish(
+        self, req: Req, *, cache: bool, backed_up_len: Optional[int] = None
+    ) -> None:
         req_pool_idx = req.kv.req_pool_idx
         owned_start = self._owned_start.pop(req_pool_idx, None)
         if owned_start is None:
@@ -112,7 +114,12 @@ class HiSparseHiCache:
         allocated_len = int(self.req_to_host_pool_allocated_len[req_pool_idx])
         try:
             if cache:
-                self._checkpoint(req, owned_start=owned_start, allocated_len=allocated_len)
+                self._checkpoint(
+                    req,
+                    owned_start=owned_start,
+                    allocated_len=allocated_len,
+                    backed_up_len=backed_up_len,
+                )
             else:
                 self._free_owned(req_pool_idx, owned_start, allocated_len)
         finally:
@@ -123,11 +130,24 @@ class HiSparseHiCache:
             req.kv.cache_inserted_len = 0
             req.skip_radix_cache_insert = True
 
-    def _checkpoint(self, req: Req, *, owned_start: int, allocated_len: int) -> None:
+    def _checkpoint(
+        self,
+        req: Req,
+        *,
+        owned_start: int,
+        allocated_len: int,
+        backed_up_len: Optional[int] = None,
+    ) -> None:
         req.refresh_fill_ids()
         req_pool_idx = req.kv.req_pool_idx
         tree = self._tree()
-        cache_len = tree.hisparse_cacheable_len(req)
+        max_len = (
+            allocated_len
+            if backed_up_len is None
+            else min(allocated_len, backed_up_len)
+        )
+        key = tree.hisparse_host_key(req, max_len=max_len)
+        cache_len = len(key)
         assert cache_len <= allocated_len
         if cache_len > owned_start:
             host_indices = self.req_to_host_pool[
@@ -142,7 +162,7 @@ class HiSparseHiCache:
                 load=False,
             )
         host_indices = self.req_to_host_pool[req_pool_idx, :cache_len]
-        result = tree.checkpoint_hisparse_host(req, host_indices=host_indices)
+        result = tree.checkpoint_hisparse_host(req, host_indices=host_indices, key=key)
         if result.host_insert_dropped:
             self._free_owned(req_pool_idx, owned_start, allocated_len)
             return
@@ -188,9 +208,12 @@ class HiSparseHiCache:
         if indexer_entry is None:
             return
         indexer = indexer_entry.host_pool
-        target = indexer.device_pool
+        target = indexer_entry.device_pool
         if load:
-            for layer_id in range(target.layer_num):
+            target_layers = getattr(indexer, "_live_target_layers", None)
+            if target_layers is None:
+                target_layers = range(target.layer_num)
+            for layer_id in target_layers:
                 indexer.load_to_device_per_layer(
                     target,
                     host_indices,
@@ -198,15 +221,29 @@ class HiSparseHiCache:
                     layer_id,
                     io_backend="kernel",
                 )
-            for draft_id, draft in enumerate(indexer.mtp_draft_device_pools):
-                indexer.load_to_device_per_layer(
-                    draft,
-                    host_indices,
-                    device_indices,
-                    target.layer_num + draft_id,
-                    io_backend="kernel",
-                    is_draft=True,
-                )
+            draft_pools = indexer_entry.packed_draft_device_pools
+            draft_layer_ids = getattr(indexer, "_draft_device_layer_ids", None)
+            if draft_layer_ids is not None:
+                for draft, draft_layer_id in zip(draft_pools, draft_layer_ids):
+                    indexer.load_to_device_per_layer(
+                        draft,
+                        host_indices,
+                        device_indices,
+                        draft_layer_id,
+                        io_backend="kernel",
+                        is_draft=True,
+                    )
+            else:
+                base_layer = getattr(indexer, "end_layer", target.layer_num)
+                for draft_id, draft in enumerate(draft_pools):
+                    indexer.load_to_device_per_layer(
+                        draft,
+                        host_indices,
+                        device_indices,
+                        base_layer + draft_id,
+                        io_backend="kernel",
+                        is_draft=True,
+                    )
         else:
             indexer.backup_from_device_all_layer(
                 target, host_indices, device_indices, io_backend="kernel"

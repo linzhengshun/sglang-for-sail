@@ -239,11 +239,7 @@ def _get_mega_moe_symm_buffer(
     if _is_sail:
         mma_type = _ppu_mega_moe_mma_type(mma_type)
     fp8_quant = (
-        (
-            "channelwise"
-            if channelwise and quantization is None
-            else (quantization or "channelwise")
-        )
+        ("channelwise" if channelwise and quantization is None else quantization)
         if _is_sail and mma_type == "fp8xfp8"
         else None
     )
@@ -1365,6 +1361,7 @@ def forward_mega_moe_local_experts(
         intermediate_hidden=experts.intermediate_size_per_partition,
         mma_type=mma_type,
         activation=activation,
+        quantization=_mega_moe_fp8_quantization(experts),
     )
     if is_sail() or _device_sm == 90:
         # Use the PPU/SM90 dispatch ABI and filter IDs by the actual storage shard.

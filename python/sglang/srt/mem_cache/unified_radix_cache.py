@@ -5046,8 +5046,13 @@ class UnifiedRadixCache(BasePrefixCache):
             node, self.root_node_handle(extra_key)
         )
 
-    def _hisparse_host_key(self, req: Req) -> RadixKey:
-        token_ids = req.full_untruncated_fill_ids[: req.owned_kv_len()]
+    def hisparse_host_key(
+        self, req: Req, *, max_len: Optional[int] = None
+    ) -> RadixKey:
+        limit = req.owned_kv_len()
+        if max_len is not None:
+            limit = min(limit, max_len)
+        token_ids = req.full_untruncated_fill_ids[:limit]
         return RadixKey(
             token_ids,
             req.extra_key,
@@ -5055,13 +5060,20 @@ class UnifiedRadixCache(BasePrefixCache):
             cache_salt=req.cache_salt,
         ).page_aligned(self.page_size)
 
-    def hisparse_cacheable_len(self, req: Req) -> int:
-        return len(self._hisparse_host_key(req))
+    def hisparse_cacheable_len(
+        self, req: Req, *, max_len: Optional[int] = None
+    ) -> int:
+        return len(self.hisparse_host_key(req, max_len=max_len))
 
     def checkpoint_hisparse_host(
-        self, req: Req, *, host_indices: torch.Tensor
+        self,
+        req: Req,
+        *,
+        host_indices: torch.Tensor,
+        key: Optional[RadixKey] = None,
     ) -> InsertResult:
-        key = self._hisparse_host_key(req)
+        if key is None:
+            key = self.hisparse_host_key(req, max_len=len(host_indices))
         if len(key) == 0:
             return InsertResult(prefix_len=0, total_len=0)
         assert len(host_indices) == len(key)
