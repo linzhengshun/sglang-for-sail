@@ -5073,7 +5073,9 @@ class UnifiedRadixCache(BasePrefixCache):
         key: Optional[RadixKey] = None,
     ) -> InsertResult:
         if key is None:
-            key = self.hisparse_host_key(req, max_len=len(host_indices))
+            key = self.hisparse_host_key(
+                req, max_len=len(host_indices) + int(self.tree_core.is_eagle)
+            )
         if len(key) == 0:
             return InsertResult(prefix_len=0, total_len=0)
         assert len(host_indices) == len(key)

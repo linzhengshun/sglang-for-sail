@@ -508,10 +508,11 @@ class HiSparseSpecSwapManager:
                 :, req_pool_indices, cache_positions
             ],
         )
+        backed_up = coordinator._backed_up_len_map()
         for req in batch.reqs:
             coordinator._skip_first_backup[req.kv.req_pool_idx] = True
-            coordinator._host_backed_up_len[req.kv.req_pool_idx] = max(
-                coordinator._host_backed_up_len[req.kv.req_pool_idx],
+            backed_up[req.kv.req_pool_idx] = max(
+                backed_up.get(req.kv.req_pool_idx, 0),
                 req.kv.kv_allocated_len,
             )
 
@@ -783,7 +784,7 @@ class HiSparseCoordinator:
         # staging already backed up all prefill tokens.  Cleared after one step.
         self._skip_first_backup = [False] * max_num_req_slots
         # Contiguous target-KV token length known to be written into mem_pool_host.
-        self._host_backed_up_len = [0] * max_num_req_slots
+        self._host_backed_up_len: dict[int, int] = {}
 
         self._init_shared_index_prefetch(
             shared_index_layers=shared_index_layers,
@@ -862,6 +863,13 @@ class HiSparseCoordinator:
         if getattr(self, "hicache", None) is not None:
             self.hicache.bind(tree_cache)
 
+    def _backed_up_len_map(self) -> dict[int, int]:
+        backed_up = getattr(self, "_host_backed_up_len", None)
+        if backed_up is None:
+            backed_up = {}
+            self._host_backed_up_len = backed_up
+        return backed_up
+
     def alloc_host_slots(
         self, req_pool_idx: int, start_pos: int, num_tokens: int
     ) -> torch.Tensor:
@@ -928,7 +936,7 @@ class HiSparseCoordinator:
             0,
             prefill_len,
         )
-        self._host_backed_up_len[req.kv.req_pool_idx] = (
+        self._backed_up_len_map()[req.kv.req_pool_idx] = (
             self.host_token_len(prefill_len) * self.compress_ratio
         )
 
@@ -985,7 +993,7 @@ class HiSparseCoordinator:
 
         req.hisparse_staging = False
         self._skip_first_backup[req.kv.req_pool_idx] = True
-        self._host_backed_up_len[req.kv.req_pool_idx] = (
+        self._backed_up_len_map()[req.kv.req_pool_idx] = (
             host_len * self.compress_ratio
         )
         logger.debug("HiSparse: admitting request %s directly", req.rid)
@@ -1301,14 +1309,15 @@ class HiSparseCoordinator:
 
         device_locs = self.req_to_device_buffer[backup_req_indices, buffer_slot]
 
+        backed_up = self._backed_up_len_map()
         host_locs_list = []
         for i in backup_indices:
             req_idx = int(req_pool_indices_cpu[i])
             start_pos = (int(seq_lens_cpu[i]) - 1) // self.compress_ratio - 1
             host_locs = self.alloc_host_slots(req_idx, start_pos, 1)
             host_locs_list.append(host_locs)
-            self._host_backed_up_len[req_idx] = max(
-                self._host_backed_up_len[req_idx],
+            backed_up[req_idx] = max(
+                backed_up.get(req_idx, 0),
                 (start_pos + 1) * self.compress_ratio,
             )
         host_locs = torch.cat(host_locs_list)
@@ -1466,7 +1475,7 @@ class HiSparseCoordinator:
         self.req_to_host_pool[req.kv.req_pool_idx, :] = -1
         self.req_to_host_pool_allocated_len[req.kv.req_pool_idx] = 0
         self._skip_first_backup[req.kv.req_pool_idx] = False
-        self._host_backed_up_len[req.kv.req_pool_idx] = 0
+        self._backed_up_len_map().pop(req.kv.req_pool_idx, None)
         self.spec_swap.free_unrotated_scratch(req.kv.req_pool_idx)
         req.hisparse_staging = False
 
@@ -1502,7 +1511,7 @@ class HiSparseCoordinator:
             self.hicache.finish(
                 req,
                 cache=cache,
-                backed_up_len=self._host_backed_up_len[req_pool_idx],
+                backed_up_len=self._backed_up_len_map().get(req_pool_idx, 0),
             )
         allocated_locs = self.req_to_token_pool.req_to_token[
             req_pool_idx, :allocated_len
@@ -1555,7 +1564,7 @@ class HiSparseCoordinator:
         self.lru_slots[:, req.kv.req_pool_idx, :].copy_(self._lru_init)
         self.spec_swap.clear_scratch(req_pool_idx)
         self._skip_first_backup[req.kv.req_pool_idx] = False
-        self._host_backed_up_len[req.kv.req_pool_idx] = 0
+        self._backed_up_len_map().pop(req.kv.req_pool_idx, None)
 
     def _run_swap_in_kernel(
         self,

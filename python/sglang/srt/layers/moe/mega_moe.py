@@ -258,7 +258,11 @@ def _get_mega_moe_symm_buffer(
             num_shared_experts,
             deep_gemm.get_num_sms(),
             # PPU FP8 pre-dispatch and compute share workspace generation state.
-            torch.cuda.current_stream() if _is_sail and mma_type == "fp8xfp8" else None,
+            (
+                torch.cuda.current_stream()
+                if _is_sail and mma_type == "fp8xfp8" and torch.cuda.is_available()
+                else None
+            ),
         )
         buf = _MEGA_MOE_SYMM_BUFFER.get(key)
         if buf is None:
